@@ -364,7 +364,8 @@ static long copy_vector(
 
 static void signal_arrival(
 
-    shr_q_s *q
+    shr_q_s *q,
+    long prev_count     // COUNT before this add; 0 => added to empty queue
 
 )   {
 
@@ -380,7 +381,7 @@ static void signal_arrival(
     (void)sem_getvalue( (sem_t*)&array[ DEQ_SEM ], &sval );
     union sigval sv = { .sival_int = sval };
 
-    if ( sval == 0 ) {
+    if ( prev_count == 0 ) {
 
         (void)sigqueue( array[ LISTEN_PID ], array[ LISTEN_SIGNAL ], sv );
 
@@ -682,7 +683,6 @@ static void post_process_enq(
     // update last add timestamp
     struct timespec prev_time = *(struct timespec*) &array[ TS_SEC ];
     DWCAS( (DWORD*) &array[ TS_SEC ], (DWORD*) &prev_time, curr_time );
-    signal_arrival( q );
 }
 
 
@@ -702,7 +702,8 @@ static sh_status_e enq_data(
 
     shr_q_s *q,         // pointer to queue, not NULL
     long data_slot,     // data to be added to queue
-    DWORD curr_time     // timestamp of the data
+    DWORD curr_time,    // timestamp of the data
+    long *prev_count    // out: COUNT before this add
 
 )   {
 
@@ -734,6 +735,7 @@ static sh_status_e enq_data(
     }
 
     long count = AFA( &array[ COUNT ], 1 );
+    *prev_count = count;
 
     post_process_enq( q, count, curr_time );
 
@@ -748,7 +750,8 @@ static sh_status_e enq(
     shr_q_s *q,         // pointer to queue, not NULL
     void *value,        // pointer to item, not NULL
     size_t length,      // length of item
-    sh_type_e type      // data type
+    sh_type_e type,     // data type
+    long *prev_count    // out: COUNT before this add
 
 )   {
 
@@ -777,7 +780,7 @@ static sh_status_e enq(
     }
 
     DWORD timestamp = { .low = curr_time.tv_sec, .high = curr_time.tv_nsec };
-    return enq_data( q, data_slot, timestamp );
+    return enq_data( q, data_slot, timestamp, prev_count );
 }
 
 
@@ -785,7 +788,8 @@ static sh_status_e enqv(
 
     shr_q_s *q,         // pointer to queue struct -- not NULL
     sq_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt            // count of vector array -- must be >= 2
+    int vcnt,           // count of vector array -- must be >= 2
+    long *prev_count    // out: COUNT before this add
 
 )   {
 
@@ -821,7 +825,7 @@ static sh_status_e enqv(
     }
 
     DWORD timestamp = { .low = curr_time.tv_sec, .high = curr_time.tv_nsec };
-    return enq_data( q, data_slot, timestamp );
+    return enq_data( q, data_slot, timestamp, prev_count );
 }
 
 
@@ -2141,7 +2145,8 @@ extern sh_status_e shr_q_add(
 
     }
 
-    status = enq( q, value, length, SH_STRM_T );
+    long prev_count = 0;
+    status = enq( q, value, length, SH_STRM_T, &prev_count );
 
     if ( status ) {
 
@@ -2157,6 +2162,8 @@ extern sh_status_e shr_q_add(
         unguard_q_memory( q );
         return status;
     }
+
+    signal_arrival( q, prev_count );
 
 
     check_for_level_event( q );
@@ -2209,7 +2216,8 @@ extern sh_status_e shr_q_add_wait(
 
     }
 
-    status = enq( q, value, length, SH_STRM_T );
+    long prev_count = 0;
+    status = enq( q, value, length, SH_STRM_T, &prev_count );
 
     if ( status != SH_OK ) {
 
@@ -2226,6 +2234,8 @@ extern sh_status_e shr_q_add_wait(
         return status;
 
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2280,7 +2290,8 @@ extern sh_status_e shr_q_add_timedwait(
 
     }
 
-    status = enq( q, value, length, SH_STRM_T );
+    long prev_count = 0;
+    status = enq( q, value, length, SH_STRM_T, &prev_count );
     if ( status ) {
 
         enq_release_gate( q );
@@ -2296,6 +2307,8 @@ extern sh_status_e shr_q_add_timedwait(
         return status;
 
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2347,13 +2360,14 @@ extern sh_status_e shr_q_addv(
 
     }
 
+    long prev_count = 0;
     if ( vcnt == 1 ) {
 
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type );
+        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
 
     } else {
 
-        status = enqv( q, vector, vcnt );
+        status = enqv( q, vector, vcnt, &prev_count );
 
     }
 
@@ -2372,6 +2386,8 @@ extern sh_status_e shr_q_addv(
         return status;
 
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2422,13 +2438,14 @@ extern sh_status_e shr_q_addv_wait(
 
     }
 
+    long prev_count = 0;
     if ( vcnt == 1 ) {
 
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type );
+        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
 
     } else {
 
-        status = enqv( q, vector, vcnt) ;
+        status = enqv( q, vector, vcnt, &prev_count );
 
     }
 
@@ -2447,6 +2464,8 @@ extern sh_status_e shr_q_addv_wait(
         return status;
 
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2502,13 +2521,14 @@ extern sh_status_e shr_q_addv_timedwait(
 
     }
 
+    long prev_count = 0;
     if ( vcnt == 1 ) {
 
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type );
+        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
 
     } else {
 
-        status = enqv( q, vector, vcnt );
+        status = enqv( q, vector, vcnt, &prev_count );
 
     }
 
@@ -2527,6 +2547,8 @@ extern sh_status_e shr_q_addv_timedwait(
         return status;
 
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
