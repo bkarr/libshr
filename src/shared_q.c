@@ -1130,6 +1130,12 @@ static long lifo_remove(
     long gen = array[ STACK_HD_CNT ];
     long top = array[ STACK_HEAD ];
 
+    if ( top == 0 ) {
+
+        return 0;   // stack emptied by another remove, try again
+
+    }
+
     view_s view = insure_in_range( (shr_base_s*) q, top );
     array = view.extent->array;
     long data_slot = array[ top + VALUE_OFFSET ];
