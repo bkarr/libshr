@@ -51,10 +51,44 @@ quint verify shared_q.qnt --main lifo_small --backend tlc --invariant lifoSafety
 
 `fifoSafety` and `lifoSafety` bundle these.
 
+## Data slot allocator
+
+`data_alloc.qnt` is a separate model of `alloc_data_slots`,
+`find_first_fit`, `lookup_freed_data`, `alloc_new_data` and
+`free_data_slots`: the per-size buckets of free blocks, each a counted stack
+threaded through the first word of the free blocks.  The queue between the
+allocating producer and the freeing consumer is abstracted to a set, so
+blocks may be freed in any order.
+
+```bash
+quint verify data_alloc.qnt --main alloc_small --backend tlc --invariant safety
+quint verify data_alloc.qnt --main alloc_2cls  --backend tlc --invariant safety
+quint verify data_alloc.qnt --main alloc_aba   --backend tlc --invariant safety
+```
+
+| module        | allocators x ops | freers | classes | notes                             |
+|---------------|------------------|--------|---------|-----------------------------------|
+| `alloc_small` | 2 x 2            | 2      | 1       | smallest concurrent instance      |
+| `alloc_3a1f`  | 3 x 1            | 1      | 1       |                                   |
+| `alloc_1a2f`  | 1 x 4            | 2      | 1       | one allocator cycling blocks      |
+| `alloc_aba`   | 2 x 3            | 1      | 1       | smallest instance allowing stack ABA |
+| `alloc_2cls`  | 2 x 2            | 2      | 2       | small request served from larger bucket |
+| `alloc_nomem` | 2 x 3            | 1      | 2       | one block, allocations fail NOMEM |
+| `alloc_1cls`  | 2 x 3            | 2      | 1       | large; needs a long TLC run       |
+
+| invariant          | meaning                                                      |
+|--------------------|--------------------------------------------------------------|
+| `noFault`          | no bad dereference; no block returned smaller than requested |
+| `stacksWellFormed` | each bucket is a cycle-free chain of valid blocks            |
+| `blocksExclusive`  | no double allocation, no double free                         |
+| `noLeak`           | every carved block is free, in transit, or owned             |
+| `sizePreserved`    | a block stays in the bucket for the size it was carved with  |
+| `allReturned`      | at quiescence every block is back on a free stack            |
+
 ## Not modelled
 
-- the data slot allocator (`alloc_data_slots` / `free_data_slots` buckets);
-  an item is represented by its id in the node's value word
+- the queue and the data slot allocator are checked separately, not as one
+  combined state machine; in `shared_q.qnt` an item is just its id
 - extent growth (`expand`, `resize_extent`, `mremap`)
 - events, signals, timestamps, CoDel / expiry discard, vectors
 - weak memory ordering: steps are sequentially consistent
