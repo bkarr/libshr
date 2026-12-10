@@ -216,9 +216,129 @@ list or node reuse, no LIFO stack (so the `STACK_HEAD` read in
 `confirmed_empty()` is not modelled), and it describes the hardware, not
 what a compiler may do with racy plain accesses.
 
+## Shared map (proposed protocol)
+
+`shared_map.qnt` is a design model. It does not describe `src/shared_map.c`
+as it is; it describes the bucket and growth protocol that code would be
+rewritten to follow, so the protocol can be checked first. The rules (R1 to
+R6) are listed at the top of the file. In short:
+
+- a slot is published only by a CAS on the bucket word `(bitmap, version)`
+- the slot word `(pair, token)` decides an entry's value and its death;
+  a dead slot is absent and nobody waits for the remover
+- a hit is acted on only after re-reading the bucket word
+- readers copy and then validate; pairs are freed at once, with no accessor
+  counts
+- growth freezes the old bucket word, freezes each slot, copies old slot `i`
+  to destination slot `i`, then marks the bucket done; any number of
+  helpers may do this at once
+- an operation that sees growth first migrates the old bucket for its key
+
+A ghost map `spec` is updated at each linearisation point. `safety` is:
+
+| invariant     | meaning                                                      |
+|---------------|--------------------------------------------------------------|
+| `matchesSpec` | the visible entries are exactly `spec`                       |
+| `noFault`     | every get / failed add / failed remove reported something that was true of `spec` during the call; no double free |
+| `noDangling`  | no visible entry refers to a freed or reused pair            |
+| `uniqueKeys`  | a key is published in at most one slot                       |
+| `noLeak`      | at quiescence no pair is leaked and no slot is stranded      |
+
+All configurations below were checked exhaustively with TLC and hold:
+
+| module             | setup                                              | states |
+|--------------------|----------------------------------------------------|--------|
+| `map_churn`        | remove+add, put, get on one key; slots are reused  | 85k    |
+| `map_add_add`      | two adds of one key, a remove and a get            | 18k    |
+| `map_grow_get`     | growth against two gets                            | 14k    |
+| `map_grow_put`     | growth against a replace of a key being moved      | 34k    |
+| `map_grow_remove`  | growth against a remove of a key being moved       | 23k    |
+| `map_grow_grow`    | two growers, so migration is helped                | 38k    |
+| `map_grow_twice`   | two successive growths, one slot per bucket        | 149k   |
+| `map_nomem`        | no table left to grow into                         | 1k     |
+| `map_grow_3`       | two helpers and a remove of a moved key            | 15.7M  |
+| `map_grow_3put`    | two helpers and a replace of a moved key           | 32.6M  |
+
+Each rule removed in turn fails, which shows the model can see its absence:
+
+| module              | rule removed                           | first failures            |
+|---------------------|----------------------------------------|---------------------------|
+| `map_no_freeze_put` | R5b freeze each slot before copying    | `matchesSpec`, `noDangling`, `noLeak`, double free |
+| `map_done_first`    | R5c read destination word, then check done | `noDangling`, `matchesSpec`, `noLeak` |
+| `map_no_validate`   | R3 re-read the bucket word on a hit    | `matchesSpec`, `noFault`  |
+| `map_no_help`       | R6 migrate the old bucket first        | `noFault` (wrong get result) |
+
+Three witnesses (`neverGrown`, `neverQuiet`, `neverWithdrawn`) are expected
+to be violated; they confirm that growth completes, every call returns, and
+the path where a late helper takes back an unpublished slot is reached.
+
+Limits of this model:
+
+- at most 3 processes, 2 slots per bucket and 3 tables; buckets of 20 slots
+  and long runs are not covered
+- sequentially consistent; the C will need ordered reads of each two-word
+  value, as in `weak_mem.qnt`
+- the allocator, table allocation and extent growth are not modelled
+- `update` / `delete` with a caller's token, vectors, eviction and
+  zero-copy handles are not modelled
+- a process that stops for ever mid-call is not modelled; by construction it
+  can leave a slot unusable, but nothing waits on it
+
+## Shared map under weak memory (ARM)
+
+`shared_map_wm.qnt` is the same proposed protocol on the memory model of
+`weak_mem.qnt`. Every word is its own location, so a two-word value (bucket
+word, slot) is read by two loads and can be torn, and a load may return an
+older value.
+
+The question was whether it is enough for every load of shared map state to
+be an *ordered* load: one after which every later load is at least as new.
+In C that is `__atomic_load_n( p, __ATOMIC_ACQUIRE )` (LDAR on ARM, a plain
+MOV on x86) or `ORDER_READS()` before a plain load. A two-word value is two
+ordered loads, first word then second, with no re-read.
+
+With every load ordered, `safety` holds:
+
+| module             | setup                                            | states |
+|--------------------|--------------------------------------------------|--------|
+| `wmap_churn`       | remove+add against a get, one key                | 2.7k   |
+| `wmap_churn3`      | remove+add, put, get on one key                  | 15.3M  |
+| `wmap_add_add`     | two adds of one key and a remove                 | 260k   |
+| `wmap_grow_get`    | growth against two gets                          | 1.7M   |
+| `wmap_grow_put`    | growth against a replace of a key being moved    | 10.0M  |
+| `wmap_grow_remove` | growth against a remove of a key being moved     | 4.7M   |
+| `wmap_grow_grow`   | two growers                                      | 7.1M   |
+| `wmap_grow_3`      | two helpers and a remove of a moved key          | bounded: 24.7M, 25 min, not finished |
+
+Torn reads need no extra re-read: the version in the bucket word only grows
+and tokens are never reused, so a torn value can neither validate nor match
+a DWCAS.
+
+With every load plain, `wmap_churn_plain`, `wmap_churn3_plain` and
+`wmap_grow_remove_plain` fail (a get returns a value the key never had, or
+reports a present key absent). `wmap_grow_grow_plain`, which has no reader,
+showed no violation in 29M states but did not finish.
+
+With one read site plain and the rest ordered (`wmap_<setup>_p_<site>`),
+every site fails in at least one setup, so none can be left plain:
+
+| site    | loads                                   | churn | churn3 | grow_remove | grow_grow |
+|---------|-----------------------------------------|-------|--------|-------------|-----------|
+| `tab`   | `cur`, `prev`                           |       |        | fails       | holds     |
+| `word`  | bucket word before the scan             | holds | fails  | fails       |           |
+| `slot`  | slot words during the scan              | holds | fails  | holds       |           |
+| `pair`  | key and value in a pair block           | fails | fails  | holds       |           |
+| `valid` | re-reads that validate a hit or a miss  | holds | fails  | holds       |           |
+| `mig`   | loads made while migrating a bucket     |       |        | fails       | bounded, no violation |
+
+Assumption: a call starts with a current view, that is, loads made inside a
+call do not observe memory as it was before the call began. Limits are those
+of `weak_mem.qnt` (no promises, no load buffering, no compiler reordering)
+and of `shared_map.qnt` (small sizes; allocator not modelled).
+
 ## Not modelled
 
-- the three models are checked separately, not composed: in `shared_q.qnt`
+- the models are checked separately, not composed: in `shared_q.qnt`
   an item is just its id, and `shared_q.qnt` and `data_alloc.qnt` assume a
   fixed-size array
 - reuse of a freed `extent_s` address by `malloc` (extent ids are unique)
