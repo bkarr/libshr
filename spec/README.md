@@ -134,6 +134,88 @@ defects.
 | `extentListOk`     | `prev` reaches `current` through mapped, growing extents        |
 | `accessorsExact`   | `accessors` equals the threads inside a guarded call            |
 
+## Weak memory (ARM)
+
+`weak_mem.qnt` checks a reduced queue under an ARM-like weak memory model,
+where a plain load may return an older value.  It is a view-based model in
+the style of Promising-ARM without promises; the header comment describes
+the rules.  The queue is reduced to `add_end`, `fifo_remove` /
+`remove_front` and the `DEQ_SEM` gate, with a fresh node per item.
+
+```bash
+quint verify weak_mem.qnt --main wm_2e1d --backend tlc --invariant safety
+quint verify weak_mem.qnt --main wm_1e2d --backend tlc --invariant safety
+quint verify weak_mem.qnt --main wm_1e2d_before --backend tlc --invariant noSpuriousEmpty
+```
+
+`integrity` is everything except `noSpuriousEmpty`: no bad dereference,
+well-formed list, no stale node contents returned, no duplicates, no loss,
+per-enqueuer order.
+
+| module    | enqueuers x items | dequeuers | `safety`    |
+|-----------|-------------------|-----------|-------------|
+| `wm_1e1d` | 1 x 2             | 1         | holds       |
+| `wm_2e1d` | 2 x 1             | 1         | holds       |
+| `wm_1e2d` | 1 x 2             | 2         | holds       |
+| `wm_2e2d` | 2 x 1             | 2         | holds       |
+
+The model found two ARM-only defects, both from comparing `HEAD` and `TAIL`
+read by independent plain loads, and both since fixed.
+
+**Empty when it is not.**  A dequeuer holding a `DEQ_SEM` token could read
+the current `HEAD` and an older `TAIL`, see them equal, and return
+`SH_ERR_EMPTY` while an item was queued (nothing was lost: the token was
+posted back).  `confirmed_empty()` in `src/shared_q.c` now rechecks with
+ordered reads.  It still reports empty when the queue really is empty with a
+token held, which is what `shr_q_prod` relies on.  Switch: `FIX_EMPTY`.
+
+**Not empty when it is.**  `remove_front` refuses to remove the node `TAIL`
+points at.  With a `TAIL` older than the `HEAD` it was compared with, that
+check could pass wrongly and the last node, or the node a lagging `TAIL`
+still points at, was removed while still part of the list.  This needs a
+remover that is allowed to try on an empty list: the free node list, which
+has no semaphore, or the item queue once `shr_q_prod` has left an extra
+token.  Two changes in `src/shared_int.c` and `next_item` close it, and
+the model shows each is insufficient alone:
+
+- `ORDER_READS()` before the `TAIL` read in `remove_front` (switch
+  `FIX_TAIL`), so `TAIL` is at least as new as the `HEAD` that produced `ref`
+- a node whose `next` points to itself is treated as the last node and not
+  removed (switch `FIX_SELF`), because `next` can also be read stale
+
+| module          | list       | setup                          | `integrity` |
+|-----------------|------------|--------------------------------|-------------|
+| `wm_prod`       | item queue | 1 item, 1 extra token          | holds       |
+| `wm_prod2`      | item queue | 2 items, 1 extra token         | bounded     |
+| `wm_free`       | free list  | 1 thread frees 2, 2 allocate   | holds       |
+| `wm_free2`      | free list  | 2 threads free 1 each, 2 allocate | bounded   |
+
+"bounded" means TLC found no violation but did not finish: `wm_prod2` was
+stopped after 15 minutes (30M states, depth 42) and `wm_free2` after 25
+minutes (49M states, depth 38).
+
+`wm_prod_before` and `wm_free_before` (no fixes), `wm_free_selfonly` and
+`wm_free_tailonly` (one fix each) all fail `integrity`; `wm_1e2d_before`
+and `wm_2e2d_before` fail `noSpuriousEmpty`.
+
+Two variants show what the result rests on:
+
+- `*_nodep` drops the rule that a load is ordered after the load that
+  produced its address.  `integrity` then fails: `add_end` reads the current
+  `TAIL`, reads stale contents of the node it points to, and its helping
+  `DWCAS` stores those into `TAIL`.  ARMv8 hardware provides this ordering;
+  C does not promise it for these unsynchronised accesses.
+- `*_relaxed` makes the atomics neither acquire nor release.  `integrity`
+  still holds in this model, but that result is weak: the main job of a
+  release store is to stop the thread's earlier plain stores from being
+  delayed past it, and this model never delays stores.
+
+Limits of this model: no promises (stores take effect in program order, no
+load buffering), a failing CAS is assumed to read the latest value, no free
+list or node reuse, no LIFO stack (so the `STACK_HEAD` read in
+`confirmed_empty()` is not modelled), and it describes the hardware, not
+what a compiler may do with racy plain accesses.
+
 ## Not modelled
 
 - the three models are checked separately, not composed: in `shared_q.qnt`
@@ -141,5 +223,6 @@ defects.
   fixed-size array
 - reuse of a freed `extent_s` address by `malloc` (extent ids are unique)
 - events, signals, timestamps, CoDel / expiry discard, vectors
-- weak memory ordering: steps are sequentially consistent
+- weak memory ordering, except in `weak_mem.qnt`: the other models are
+  sequentially consistent
 - liveness (lock-freedom); only safety invariants are checked
