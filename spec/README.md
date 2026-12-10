@@ -289,13 +289,91 @@ Limits of this model:
 - sequentially consistent; see the next section for weak memory
 - the C differs in ways the model does not cover: entries carry a hash tag,
   the destination bucket of a moved entry comes from the hash stored in the
-  pair, a bucket holds 20 entries, and retired tables are released through
-  a deferred list guarded by a count of calls in progress
+  pair, a bucket holds 20 entries, an index may be made of several
+  segments of buckets, retired indexes are released through a deferred list
+  guarded by a count of calls in progress, and which entry eviction
+  prefers (size class, sampling) is not modelled
 - the allocator, table allocation and extent growth are not modelled
 - `update` / `delete` with a caller's token, vectors, eviction and
   zero-copy handles are not modelled
 - a process that stops for ever mid-call is not modelled; by construction it
   can leave a slot unusable, but nothing waits on it
+
+### Eviction
+
+The same model covers eviction in a map with a size limit (`EVICT = true`;
+rules E1 to E3 at the top of the file). The allocator is abstracted to the
+pool of pairs; its own model is `split_alloc.qnt`.
+
+- E1: with no pair left, scan buckets from a shared hand (each after its old
+  bucket has been migrated), choose the entry with the lowest token, mark it
+  dead as a remove does, clear its bit, empty its slot. The evictor keeps
+  the pair for its own entry; it is not returned to the allocator.
+- E2: with the bucket full and no table to grow into, evict the lowest
+  token in that bucket and free its pair.
+- E3: an entry is a candidate only if the bucket word is unchanged after the
+  bucket's slots were read.
+
+An eviction updates the ghost map at the step that marks the entry dead, so
+`matchesSpec` and `noFault` treat it as a remove by another caller. All of
+these hold, checked exhaustively:
+
+| module             | setup                                                        | states |
+|--------------------|--------------------------------------------------------------|--------|
+| `map_evict_mem`    | an add evicts for memory, against two gets and a remove      | 98k    |
+| `map_evict_two`    | two adds evict at once and may choose the same victim        | 490k   |
+| `map_evict_claim`  | a remove frees a pair, one add claims a slot with it, another must evict | 456k |
+| `map_evict_bucket` | E2: full bucket, no table to grow into, against a put and a get | 478k |
+| `map_evict_grow`   | E1 while two adds grow the index                             | 57.3M  |
+
+`map_evict_no_validate` (E3 off) fails `noFault`, `noDangling`,
+`matchesSpec` and `noLeak`: the evictor takes the pair of an insert that has
+claimed a slot but not yet published it, and one pair then has two owners.
+The random simulator did not find this in 20,000 runs; TLC did.
+
+The witness `neverEvicted` is violated in every eviction configuration.
+
+Not modelled: the choice among candidates by size class, the sample size and
+scan limit, splitting the evicted block, and the decision whether to grow.
+
+## Splitting allocator
+
+`split_alloc.qnt` models the allocation path the map uses
+(`alloc_exact_data`, `pop_freed_class`, `reuse_data_slots`,
+`free_data_slots`, `alloc_new_data`). Unlike in `data_alloc.qnt`, a block
+changes size: a block popped from a larger class is halved until it fits and
+each upper half is pushed onto the free list of its own size. Memory is
+modelled in units of the smallest block, and a ghost set per process records
+the units it owns.
+
+| invariant          | meaning                                                   |
+|--------------------|-----------------------------------------------------------|
+| `stacksWellFormed` | every free list ends, holds only block addresses, no cycle |
+| `exclusive`        | no unit is in two free blocks, owned twice, or free and owned |
+| `noLeak`           | at all times every unit below `DATA_ALLOC` is free or owned |
+| `sizeRight`        | a block handed to the caller has the size asked for       |
+| `allReturned`      | at the end everything is back on the free lists           |
+| `noFault`          | no size is read as an address or the reverse              |
+
+| module         | setup                                                    | result |
+|----------------|----------------------------------------------------------|--------|
+| `salloc_split` | 2 processes split one block of 4 units                   | holds, 53k states |
+| `salloc_mixed` | 2 sizes requested; a freed piece is split again          | holds, 375k |
+| `salloc_3`     | 3 processes, 2 sizes                                     | holds, 2.6M |
+| `salloc_pop1`  | 3 processes, two blocks on one list, one round each      | holds, 2.5M |
+| `salloc_pop`   | the same with two rounds each                            | bounded: no violation in 65M states, 25 min, not finished |
+| `salloc_nomem` | nothing free and too little unused memory                | holds, 78k |
+
+Rule removed:
+
+| module           | rule removed                                  | fails |
+|------------------|-----------------------------------------------|-------|
+| `salloc_aba`     | list counter not bumped (ABA on pop)          | all of `noFault`, `stacksWellFormed`, `exclusive`, `noLeak`, `sizeRight` |
+| `salloc_no_size` | popped block's size not rewritten before split | `noFault` |
+
+Limits: 4 to 8 units of memory, 3 size classes, 3 processes; sequentially
+consistent; extent growth and the size limit are a fixed amount of memory.
+Blocks are never merged, in the model as in the C.
 
 ## Shared map under weak memory (ARM)
 
