@@ -2526,7 +2526,7 @@ int main( void ) {
     test_delete_operation();
     status = shr_map_destroy( &map );
     assert( status == SH_OK );
-    status = shr_map_create( &map, "testmap", 8192 );
+    status = shr_map_create( &map, "testmap", 4096 );
     assert( status == SH_OK );
     test_put_bucket_eviction();
     status = shr_map_destroy( &map );

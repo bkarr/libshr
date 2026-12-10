@@ -268,6 +268,14 @@ static inline char DWCAS(
     other:  independent loads may be satisfied out of order (ARM), so a full
             fence is issued (DMB ISH on ARM64).
 ============================================================================*/
+/*
+ * ALOAD is an ordered load of one word: it returns the word and makes every
+ * later load at least as new as what it returned.
+ * x86_64: an ordinary MOV
+ * ARM64:  LDAR
+ */
+#define ALOAD(mem) __atomic_load_n( (atomictype*) (mem), __ATOMIC_ACQUIRE )
+
 #if defined(__x86_64__) || defined(__i386__)
     #define ORDER_READS() __asm__ __volatile__("" ::: "memory")
 #else
@@ -383,6 +391,23 @@ extern view_s alloc_new_data(
 extern sh_status_e free_data_slots(
     shr_base_s *base,   // pointer to base struct -- not NULL
     long slot           // start of slot range
+);
+
+
+extern view_s reuse_data_slots(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slot,          // block owned by caller
+    long slots          // number of slots needed
+
+);
+
+
+extern view_s alloc_exact_data(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slots          // number of slots to allocate
+
 );
 
 

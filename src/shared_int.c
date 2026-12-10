@@ -1285,6 +1285,157 @@ static view_s realloc_data_slots(
     returns view_s where view_s.slot will contain slot index to start of
     memory if successful, otherwise, slot will be 0
 */
+/*
+    pop_freed_class -- takes one block from the free list of a size class
+
+    returns slot of block, or 0 if the list is empty
+*/
+static long pop_freed_class(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long index          // size class, blocks of ( 4 << index ) slots
+
+)   {
+
+    long bucket = MEM_BKT_START + ( 2 * index );
+    long *array = base->current->array;
+    DWORD before;
+    DWORD after;
+
+    while ( true ) {
+
+        before.low = array[ bucket ];
+        before.high = array[ bucket + 1 ];
+        if ( before.low == 0 ) {
+
+            return 0;
+        }
+
+        view_s view = insure_in_range( base, before.low );
+        array = view.extent->array;
+        after.low = array[ before.low ];
+        after.high = before.high + 1;
+        if ( DWCAS( (DWORD*) &array[ bucket ], &before, after ) ) {
+
+            break;
+        }
+
+        SPIN_PAUSE();
+    }
+
+    return before.low;
+}
+
+
+// rounds a request up to the size of the class that holds it
+static long class_size(
+
+    long slots
+
+)   {
+
+    if ( slots < 4 ) {
+
+        return 4;
+    }
+
+    if ( __builtin_popcountl( slots ) > 1 ) {
+
+        return 1L << ( LONG_BIT - __builtin_clzl( slots ) );
+    }
+
+    return slots;
+}
+
+
+/*
+    reuse_data_slots -- makes a block the caller owns fit a new request
+
+    The block must be allocated, with its size still in its first slot, and
+    at least as large as the request.  If it is larger it is split, and the
+    parts not needed are returned to the free lists of their own sizes.
+    Blocks are never merged again.
+
+    returns view with slot of zeroed block; on error the block has been freed
+*/
+extern view_s reuse_data_slots(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slot,          // block owned by caller
+    long slots          // number of slots needed
+
+)   {
+
+    slots = class_size( slots );
+
+    view_s view = insure_in_range( base, slot );
+    if ( view.status != SH_OK ) {
+
+        return (view_s) { .status = SH_ERR_NOMEM };
+    }
+
+    long size = view.extent->array[ slot ];
+    view = insure_in_range( base, slot + size - 1 );
+    if ( view.status != SH_OK || size < slots ) {
+
+        ( void ) free_data_slots( base, slot );
+        return (view_s) { .status = SH_ERR_NOMEM };
+    }
+
+    // return the upper half until what is left is the size wanted
+    while ( size > slots ) {
+
+        size >>= 1;
+        view.extent->array[ slot + size ] = size;
+        ( void ) free_data_slots( base, slot + size );
+    }
+
+    view = insure_in_range( base, slot + size - 1 );
+    long *array = view.extent->array;
+    array[ slot ] = size;
+    memset( &array[ slot + 1 ], 0, ( size - 1 ) << SZ_SHIFT );
+    view.slot = slot;
+    return view;
+}
+
+
+/*
+    alloc_exact_data -- allocates a block of exactly the size class needed
+
+    Unlike alloc_data_slots, a freed block of any larger size may be used:
+    it is split, and the parts not needed are returned to the free lists of
+    their own sizes.  Blocks are never merged again.
+
+    returns view with slot of zeroed block, or slot 0 if none is available
+*/
+extern view_s alloc_exact_data(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slots          // number of slots to allocate
+
+)   {
+
+    slots = class_size( slots );
+
+    for ( long index = __builtin_ctzl( slots ) - 2; index < MEM_SLOTS; index++ ) {
+
+        long slot = pop_freed_class( base, index );
+        if ( slot == 0 ) {
+
+            continue;
+        }
+
+        // the free list link overwrote the block's size
+        view_s view = insure_in_range( base, slot );
+        view.extent->array[ slot ] = 4L << index;
+
+        return reuse_data_slots( base, slot, slots );
+    }
+
+    return alloc_new_data( base, slots );
+}
+
+
 extern view_s alloc_data_slots(
 
     shr_base_s *base,   // pointer to base struct -- not NULL
