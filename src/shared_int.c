@@ -791,20 +791,34 @@ extern view_s insure_in_range(
     assert(base != NULL);
     assert(slot > 0);
 
-    if ( slot < base->current->slots ) {
+    extent_s *current = base->current;
 
-        return (view_s) { .status = SH_OK, .slot = slot, .extent = base->current };
+    /*
+     * Loop until the slot fits. One call to resize_extent is not enough: when
+     * threads share a handle, resize_extent can return an extent that another
+     * thread mapped from an older, smaller array[ SIZE ], which may still be
+     * too short for this slot.
+     */
+    while ( slot >= current->slots ) {
 
+        view_s view = resize_extent( base, current );
+        if ( view.status != SH_OK ) {
+
+            return view;
+
+        }
+
+        if ( view.extent == current ) {
+
+            // extent already matches array[ SIZE ], so slot is not a valid index
+            return (view_s) { .status = SH_ERR_NOMEM, .slot = 0, .extent = current };
+
+        }
+
+        current = view.extent;
     }
 
-    view_s view = resize_extent( base, base->current) ;
-    if ( view.status == SH_OK ) {
-
-        view.slot = slot;
-
-    }
-
-    return view;
+    return (view_s) { .status = SH_OK, .slot = slot, .extent = current };
 }
 
 
@@ -1394,20 +1408,33 @@ extern void release_prev_extents(
 
 )   {
 
+    /*
+     * Only one thread per handle may release at a time, and base->prev must be
+     * read after that is established. Otherwise a second thread can hold a
+     * stale head that the first thread frees, and then read head->next from
+     * freed memory once the first thread has left and accessors drops to 1.
+     */
+    long idle = 0;
+    if ( !CAS( &base->releasing, &idle, 1 ) ) {
+
+        return;
+
+    }
+
     extent_s *head = base->prev;
 
     while ( head != base->current ) {
 
         if ( base->accessors > 1 ) {
 
-            return;
+            break;
 
         }
 
         extent_s *next = head->next;
         if ( !CAS( (long*) &base->prev, (long*) &head, (long) next ) ) {
 
-            return;
+            break;
 
         }
 
@@ -1416,6 +1443,9 @@ extern void release_prev_extents(
         head = next;
 
     }
+
+    long busy = 1;
+    CAS( &base->releasing, &busy, 0 );
 }
 
 

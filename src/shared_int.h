@@ -142,6 +142,7 @@ typedef struct view
     extent_s *prev;         \
     extent_s *current;      \
     atomictype accessors;   \
+    atomictype releasing;   \
     int fd;                 \
     int prot;               \
     int flags
