@@ -1,11 +1,6 @@
 # libshr
 
-<a href="https://scan.coverity.com/projects/4816">
-  <img alt="Coverity Scan Build Status"
-       src="https://scan.coverity.com/projects/4816/badge.svg"/>
-</a>
-
-Version: 0.17.3
+Version: 0.18.2
 
 Library of data structures that exist in POSIX shared memory to be used
 for interprocess communications.
