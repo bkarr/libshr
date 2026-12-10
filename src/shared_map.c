@@ -904,7 +904,7 @@ static long copy_kv_pair(
     shr_map_s *map,             // pointer to map struct
     uint8_t *key,               // pointer to key -- not NULL
     size_t klength,             // length of key -- greater than 0
-    void *value,                // pointer to value, or NULL to reserve space
+    void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     sh_type_e type,             // data type
     long *size                  // total size of data in slots
@@ -932,10 +932,7 @@ static long copy_kv_pair(
     array[ current + DATA_LENGTH ] = vlength;
     array[ current + KEY_LENGTH ] = klength;
     memcpy( &array[ current + DATA_HDR ], key, klength );
-    if ( value ) {
-
-        memcpy( &array[ current + DATA_HDR + kslots ], value, vlength );
-    }
+    memcpy( &array[ current + DATA_HDR + kslots ], value, vlength );
 
     return current;
 }
@@ -970,8 +967,7 @@ static long copy_kv_vector(
     sh_vec_s *vector,   // pointer to vector of items -- not NULL
     int vcnt,           // count of vector array -- must be >= 2
     sh_type_e type,     // type represented by vector
-    long *size,         // total size of data in slots
-    bool strict         // enforce vector base pointer being not NULL
+    long *size          // total size of data in slots
 
 )   {
 
@@ -984,7 +980,7 @@ static long copy_kv_vector(
 
         if ( vector[i].type <= 0 ||
              vector[i].len <= 0  ||
-             ( strict && vector[i].base == NULL ) ) {
+             vector[i].base == NULL ) {
 
             return -1;
         }
@@ -1019,10 +1015,7 @@ static long copy_kv_vector(
 
         array[ slot++ ] = vector[ i ].type;
         array[ slot++ ] = vector[ i ].len;
-        if ( vector[ i ].base != NULL ) {
-
-            memcpy( &array[ slot ], vector[ i ].base, vector[ i ].len );
-        }
+        memcpy( &array[ slot ], vector[ i ].base, vector[ i ].len );
         slot += calc_data_slots( vector[ i ].len );
     }
 
@@ -2901,7 +2894,7 @@ extern sm_item_s shr_map_addv(
     
     } else {
 
-        data_slot = copy_kv_vector( map, key, klength, vector, vcnt, repr, &slot_count, true );
+        data_slot = copy_kv_vector( map, key, klength, vector, vcnt, repr, &slot_count );
     }
 
     if ( data_slot < HDR_END ) {
@@ -3212,7 +3205,7 @@ extern sm_item_s shr_map_putv(
     
     } else {
 
-        data_slot = copy_kv_vector( map, key, klength, vector, vcnt, repr, &slot_count, true );
+        data_slot = copy_kv_vector( map, key, klength, vector, vcnt, repr, &slot_count );
     }
 
     if ( data_slot < HDR_END ) {
@@ -3353,7 +3346,7 @@ extern sm_item_s shr_map_updatev(
     
     } else {
 
-        data_slot = copy_kv_vector( map, key, klength, vector, vcnt, repr, &slot_count, true );
+        data_slot = copy_kv_vector( map, key, klength, vector, vcnt, repr, &slot_count );
     }
 
     if ( data_slot < HDR_END ) {
@@ -3471,134 +3464,6 @@ extern bool shr_map_is_valid(
     munmap( array, size );
     close( fd );
     return true;
-}
-
-
-/*
-    shr_map_prep -- allocates a key/vector of values pair to map memory without indexing
-
-    The shr_map_prep function will attempt to allocate and copies the key and the provided
-    vector fields to map memory.  If a pointer to data is not provided for a vector field, 
-    memory sufficient to hold the length of the data will still be allocated.  Data for field 
-    can be populated later using shr_map_resolve to obtain the physical address of the field.  
-
-    returns sh_status_e:
-
-    SH_OK               on success
-    SH_ERR_ARG          if pointer to map struct, key, vectorr, or handle
-                        is NULL, or key length or vcnt is 0
-	SH_ERR_NOMEM	    failed memory allocation
-*/
-extern sh_status_e shr_map_prep(
-
-    shr_map_s *map,             // pointer to map struct -- not NULL
-    uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
-    sh_vec_s *vector,           // pointer to vector of items -- not NULL
-    int vcnt,                   // count of vector array -- must be >= 1
-    sh_type_e repr,             // type represented by vector
-    long *handle,               // pointer to handle -- not NULL
-    long *token                 // state token -- not NULL
-
-)   {
-
-    if ( map == NULL || 
-         key == NULL || 
-         klength == 0 || 
-         vector == NULL || 
-         vcnt < 1 || 
-         handle == NULL ) {
-
-        return SH_ERR_ARG;
-    }
-
-    guard_map_memory( map );
-
-    long slot_count = 0;
-    long data_slot = 0;
-
-    if ( vcnt == 1 ) {
-        
-        data_slot = copy_kv_pair( map, key, klength, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &slot_count );
-    
-    } else {
-
-        data_slot = copy_kv_vector( map, key, klength, vector, vcnt, repr, &slot_count, false );
-    }
-
-    if ( data_slot < HDR_END ) {
-        
-        unguard_map_memory( map );
-        return SH_ERR_NOMEM;
-    }
-
-    //long *array = map->current->array;
-    //long hash = compute_hash( array[ BUCKET_COUNT ], key, klength, map->seed );
-    *handle = data_slot;
-
-    unguard_map_memory( map );
-    return SH_OK;
-}
-
-
-extern sh_status_e shr_map_invoke(
-
-    shr_map_s *map,             // pointer to map struct -- not NULL
-    long handle,                // handle to k/v pair item
-    long token,                 // state token
-    int field,                  // data field desired 
-    shr_clbck_f function        // callback function to be invoked with k/v pair field address
-                                //
-)   {
-    return SH_OK;
-}
-
-
-extern sh_status_e shr_map_commit(
-
-    shr_map_s *map,             // pointer to map struct -- not NULL
-    long handle,                // handle to k/v pair item
-    long token                  // state token
-                                  
-)   {
-    return SH_OK;
-}
-
-
-extern sh_status_e shr_map_release(
-
-    shr_map_s *map,             // pointer to map struct -- not NULL
-    long handle,                // handle to k/v pair item
-    long token                  // state token
-                                  
-)   {
-    return SH_OK;
-}
-
-
-extern sh_status_e shr_map_get_handle(
-
-    shr_map_s *map,             // pointer to map struct -- not NULL
-    uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
-    long *handle,               // pointer to handle -- not NULL
-    long *token                 // state token -- not NULL
-
-)   {
-    return SH_OK;
-}
-
-
-extern sm_item_s shr_map_get_item(
-
-    shr_map_s *map,             // pointer to map struct -- not NULL
-    long handle,                // handle to k/v pair item
-    long token,                 // state token
-    void **buffer,              // address of buffer pointer -- not NULL
-    size_t *buff_size           // pointer to size of buffer -- not NULL
-
-)   {
-    return (sm_item_s){0};
 }
 
 

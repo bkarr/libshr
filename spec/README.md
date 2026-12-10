@@ -294,8 +294,7 @@ Limits of this model:
   guarded by a count of calls in progress, and which entry eviction
   prefers (size class, sampling) is not modelled
 - the allocator, table allocation and extent growth are not modelled
-- `update` / `delete` with a caller's token, vectors, eviction and
-  zero-copy handles are not modelled
+- `update` / `delete` with a caller's token and vectors are not modelled
 - a process that stops for ever mid-call is not modelled; by construction it
   can leave a slot unusable, but nothing waits on it
 
