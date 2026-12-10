@@ -5,7 +5,7 @@
        src="https://scan.coverity.com/projects/4816/badge.svg"/>
 </a>
 
-Version: 0.17.3
+Version: 0.18.2
 
 Library of data structures that exist in POSIX shared memory to be used
 for interprocess communications.
@@ -33,29 +33,73 @@ events
 - Vectors can pass type information for respective data fields
 
 
+#### Features of shared_map
+- Lock-free associative map of key/value pairs shared between processes
+- Keys and values of arbitrary size, with no preset maximum
+- Values can be vectors of fields, each with its own type
+- add (fails if the key exists), put (insert or replace), get, and remove
+- update and delete that apply only if the caller's state token still matches,
+for optimistic concurrency
+- Read part of one field, or just the types and lengths of the fields, without
+copying the whole value
+- The index grows as the map fills; any process in a call helps the move
+- Optional memory limit: when it is reached the map evicts the entries written
+longest ago instead of failing
+- Every value returned is a copy in the caller's buffer, so a reader never
+holds a reference into shared memory
+- Test name to verify that it is a valid map
+
+#### Changes to shared_q since 0.17.3
+- Runs on ARM64 as well as x86_64, with builds tuned for AWS Graviton 2 to 5;
+one set of atomic primitives is used on both
+- Fixed a lost wakeup when an item arrived as a remove was about to block
+- Fixed a SIGBUS and two races when several threads sharing one handle grew
+the queue at once
+- Fixed removes that could report an empty queue, or miss an item, on
+processors with weaker memory ordering than x86
+- Fixed a crash in LIFO mode when the stack was emptied by another process
+- Formal models of the queue, the memory allocator and memory growth, checked
+with a model checker (see `spec/README.md`)
+
 #### Working
 - shared_q -- interprocess queueing of arbitrary sized data of any type,
 still developing unit tests, and tuning and optimization will be ongoing
 - shrq_harness -- multi-threaded test harness for performance/stress testing
 shared_q
 - sharedq -- command line utility for managing/testing queues
+- shrmap_harness -- multi-threaded test harness for performance/stress testing
+shared_map
+- sharedmap -- command line utility for managing/testing maps
 
-#### Partially working
+#### Newly working
+- shared_map -- associative map of key/value pairs of arbitrary data. Unit
+tests and multi-threaded stress tests pass on x86_64. It has not yet been run
+on ARM64, and its memory layout may still change
 
-#### Planned
-- shared_map -- associative map of key/value pairs of arbitrary data
+#### Known limits of shared_map
+- No zero copy access to values
+- A map with a memory limit that has filled with small values cannot later
+store much larger ones, because freed memory blocks are split but never merged
+- If a process is killed in the middle of a call, memory of retired indexes is
+no longer released, and one slot of the index may be left unusable; the map
+keeps working
 
 ***
 
 ## Dependencies
-- compiler that supports C11 standard atomics or gcc atomic builtins
-- 64 bit implementation that is not C11 compliant still dependent on x86_64 and cmpxchg16b instruction
+- gcc or clang with the `__atomic` builtins, including a 128 bit compare and exchange (links with libatomic)
+- x86_64 with the cmpxchg16b instruction, or ARM64
+- POSIX shared memory, semaphores and real time signals
 - Removed explicit dependency on little endian ordering, but big endian ordering untested.
 
 ## Build
     ~ $ git clone https://github.com/bkarr/libshr.git
     ~ $ cd libshr
     ~/libshr $ make all
+
+On AWS Graviton, a build tuned for the processor generation:
+
+    ~/libshr $ make graviton3
 
 ## Test
 Unit test:
@@ -66,21 +110,54 @@ Performance/stress test:
 
     ~/libshr $ cd shrq_harness
     ~/libshr/shrq_harness $ ./shrq_harness 2 1 100000
-	input SUM[0..100000]=5000050000 output=5000050000
-	time:  0.1693
+    input SUM[0..100000]=5000050000 output=5000050000
+    time:  0.0566
     ~/libshr/shrq_harness $ ./shrq_harness 2 1 1000000
     input SUM[0..1000000]=500000500000 output=500000500000
-    time:  1.6509
+    time:  0.6061
     ~/libshr/shrq_harness $ ./shrq_harness 8 1 530000
-	input SUM[0..2200000]=2420001100000 output=2420001100000
-	time:  0.9959
+    input SUM[0..2120000]=2247201060000 output=2247201060000
+    time:  1.5353
     ~/libshr/shrq_harness $ ./shrq_harness 8 1 5300000
-	input SUM[0..22000000]=242000011000000 output=242000011000000
-	time:  9.9698
+    input SUM[0..21200000]=224720010600000 output=224720010600000
+    time:  11.6198
 
+Currently on my laptop, an AMD Ryzen 7 8840U (4 cores, 8 threads) running Linux
+under WSL2, with 4 writers and 4 readers the harness writes to and reads from
+the queue at about 1.8 million items per second on the long run above (three
+runs took 11.4 to 13.0 seconds for 21.2 million items), and about 1.4 million
+per second on the short one.  A single writer and reader pass about 1.7 million
+items per second.
 
+Stress test of shared_map:
 
- Currently on my Core i7 based laptop with 1 thread per each of the 8 CPUs, 4 readers and 4 writers, the harness can write to and read from the queue at a rate of more than 2.2 million items per second.
+    ~/libshr $ cd shrmap_harness
+    ~/libshr/shrmap_harness $ ./shrmap_harness 8 2000 200000
+    keys present=1440 count=1440 inserts-removes=1440 errors=0
+    map size=929792 bytes
+    time:  0.4037
+    rate:  3963152 calls per second
+    PASSED
+    ~/libshr/shrmap_harness $ ./shrmap_harness 8 20000 200000 4194304
+    keys present=9691 count=9691 evicted=243710 out of memory=0 errors=0
+    map size=4194304 bytes
+    time:  0.8760
+    rate:  1826482 calls per second
+    PASSED
+
+The arguments are the number of threads, the number of distinct keys they share,
+the calls each thread makes, and an optional memory limit in bytes.  Each thread
+adds, replaces, removes and reads keys chosen at random (4 calls in 10 are
+reads), and every value that comes back is checked against its key.  At the end
+the keys still present are counted by reading each one, by the map's own count,
+and by the inserts less the removes the threads saw succeed; all three must
+agree.  With a memory limit the map evicts, so only the first two are compared.
+
+On the same laptop 8 threads make about 4 million calls per second on a map of
+a few thousand keys.  The rate falls sharply while a map is growing to tens of
+megabytes (about 130 thousand calls per second for one thread filling a 43
+megabyte map), because the shared memory file is extended a few pages at a
+time and remapped each time.
 
 ## Install
     ~/libshr $ sudo make install
@@ -104,6 +181,7 @@ Performance/stress test:
       remove		remove item from queue
       listen		listen for add to empty queue
       call			call when there are removes on empty queue
+      pull			demo of pull model based on call signal
 
        modifiers		 effects
       -----------		---------
@@ -167,9 +245,113 @@ Performance/stress test:
     0140 6C 20 63 6C 65 61 6E 20 69 6E 73 74 61 6C 6C 0A    l clean install.
 
 
+## Command line interface for maps
+
+    ~/libshr/sharedmap $ ./sharedmap help
+    sharedmap [modifiers] <cmd>
+
+       cmds			 actions
+      ------		----------
+      add			add key and value, fails if key exists
+      attr			print types and lengths of the fields of a value
+      create		create map
+      delete		remove key if value is unchanged since token
+      destroy		destroy map
+      get			print value of key
+      help			print list of commands
+      list			list of maps
+      load			put a key and value for each line of input
+      put			add key and value, or replace value of key
+      remove		remove key and print its value
+      select		print part of one field of a value
+      update		replace value if unchanged since token
+
+       modifiers		 effects
+      -----------		---------
+      -h			prints help for the specified command
+      -x			prints output as hex dump
+      -v			prints output with headers
+
+    ~/libshr/sharedmap $ ./sharedmap create testmap
+    ~/libshr/sharedmap $ ./sharedmap add testmap color green
+    ~/libshr/sharedmap $ ./sharedmap -v get testmap color
+    token:  1
+    type:   object
+    length: 5
+    green
+    ~/libshr/sharedmap $ ./sharedmap -v update testmap color blue 1
+    token:  2
+    ~/libshr/sharedmap $ ./sharedmap update testmap color pink 1
+    sharedmap:  key exists or token does not match, current value follows
+    token:  2
+    type:   object
+    length: 4
+    blue
+    ~/libshr/sharedmap $ ./sharedmap put testmap makefile Makefile
+    ~/libshr/sharedmap $ ./sharedmap select testmap makefile 0 8 7
+    /bin/sh
+    ~/libshr/sharedmap $ ./sharedmap -v list
+
+    	  maps  		  count 		   size
+    	--------		---------		----------
+    	testmap         	        2		      4096
+
+    ~/libshr/sharedmap $ ./sharedmap remove testmap color
+    blue
+    ~/libshr/sharedmap $ ./sharedmap destroy testmap
+
+A value that names a file stores the contents of the file.  The token printed
+with -v identifies one stored value; update and delete take it and act only if
+the value has not been replaced since.
+
+## Using shared_map
+
+    #include <shared_map.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+
+    int main( void ) {
+
+        shr_map_s *map = NULL;
+        void *buffer = NULL;        // allocated and grown by the library
+        size_t size = 0;
+
+        // 0 means no memory limit; a limit makes the map evict when full
+        if ( shr_map_create( &map, "example", 0 ) != SH_OK ) {
+            return 1;
+        }
+
+        char *key = "color";
+        char *value = "green";
+        sm_item_s item = shr_map_put( map, (uint8_t*) key, strlen( key ),
+                                      value, strlen( value ), &buffer, &size );
+
+        item = shr_map_get( map, (uint8_t*) key, strlen( key ), &buffer, &size );
+        if ( item.status == SH_OK ) {
+            printf( "%.*s\n", (int) item.vlength, (char*) item.value );
+        }
+
+        // replace only if nobody has changed it since the get
+        value = "blue";
+        item = shr_map_update( map, (uint8_t*) key, strlen( key ), value,
+                               strlen( value ), &buffer, &size, item.token );
+        if ( item.status == SH_ERR_CONFLICT ) {
+            // another process got there first; item.value is what it wrote
+        }
+
+        item = shr_map_remove( map, (uint8_t*) key, strlen( key ), &buffer, &size );
+
+        free( buffer );
+        shr_map_destroy( &map );    // or shr_map_close to leave it for others
+        return 0;
+    }
+
+Another process attaches to the same map with `shr_map_open( &map, "example" )`.
+
 ## Examples
-For right now, unit tests, multi-threaded test harness, and the command line
-utility all provide working examples of how to use the library.
+For right now, unit tests, the multi-threaded test harnesses, and the command line
+utilities all provide working examples of how to use the library.
 
 There are also examples in C++ and D languages in the examples subdirectory.  The D language examples use the dmd compiler version 2.067.1.  To build the
 examples simply enter 'make examples' on the command line in the libshr directory.

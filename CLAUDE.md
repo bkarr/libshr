@@ -6,10 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.18.2 (latest release tag; `README.md` still says 0.17.3)
+Version: 0.18.2
 License: MIT
 
-The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is built and tested (`src/shared_map.o`, `make check`) but is not yet part of `lib/libshr.a` or `lib/libshr.so`: `lib/Makefile` lists only the queue objects. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
+The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
 
 ## Build Commands
 
@@ -43,7 +43,9 @@ The build system creates:
 - `lib/libshr.a` - static library
 - `lib/libshr.so` - shared library
 - `sharedq/sharedq` - command-line queue management utility
-- `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness
+- `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness for the queue
+- `sharedmap/sharedmap` - command-line map utility (create, destroy, list, add, put, get, remove, update, delete, attr, select, load)
+- `shrmap_harness/shrmap_harness` - multi-threaded stress test harness for the map
 
 ## Testing
 
@@ -72,6 +74,15 @@ cd shrq_harness
 ./shrq_harness 8 1 530000
 ```
 The harness validates correct ordering by summing integer values and reports throughput.
+
+```bash
+cd shrmap_harness
+./shrmap_harness <threads> <keys> <iterations_per_thread> [<max_size>]
+
+./shrmap_harness 8 2000 200000            # unlimited map
+./shrmap_harness 8 20000 200000 4194304   # 4 MB limit, exercises eviction
+```
+Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict). It prints `PASSED` or `FAILED` and exits non-zero on failure. Runs with many keys are slow while the map grows, because `expand` in `shared_int.c` extends the file by only the pages needed and remaps each time.
 
 ## Architecture
 
@@ -143,8 +154,10 @@ The harness validates correct ordering by summing integer values and reports thr
 Makefile              # Top-level: iterates through subdirs
 ├── src/Makefile      # Compiles .c → .o files, runs tests
 ├── lib/Makefile      # Creates libshr.a and libshr.so from objects
-├── sharedq/Makefile  # Builds CLI utility
-├── shrq_harness/Makefile  # Builds test harness
+├── sharedq/Makefile  # Builds queue CLI utility
+├── sharedmap/Makefile  # Builds map CLI utility
+├── shrq_harness/Makefile  # Builds queue test harness
+├── shrmap_harness/Makefile  # Builds map test harness
 └── examples/Makefile # Builds C++ and D examples
 ```
 
