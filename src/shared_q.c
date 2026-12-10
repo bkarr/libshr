@@ -853,6 +853,13 @@ static long next_item(
 
     }
 
+    if ( next == slot ) {
+
+        // node points to itself: it is the last node, there is no next item
+        return 0;
+
+    }
+
     view = insure_in_range( (shr_base_s*) q, next + VALUE_OFFSET );
 
     if ( view.slot == 0 ) {
@@ -1286,6 +1293,43 @@ static void post_process_deq(
 }
 
 
+/*
+    confirmed_empty -- recheck an apparently empty queue with ordered reads
+
+    The fast check in deq() reads HEAD and TAIL with two independent plain
+    loads. On a weakly ordered CPU (ARM) the TAIL load may return an older
+    value than the HEAD load, so a caller holding a DEQ_SEM token can see
+    HEAD == TAIL while an item is queued. Reading the stack head, then HEAD,
+    then TAIL with ORDER_READS() between them makes each read at least as new
+    as the one before, so equality here means the queue really was empty.
+
+    A genuinely empty queue with a token held is legitimate (shr_q_prod), so
+    the caller must still be able to return SH_ERR_EMPTY rather than retry
+    forever.
+
+    returns true if queue is empty, otherwise, false
+*/
+static bool confirmed_empty(
+
+    long *array     // active q array
+
+)   {
+
+    atomictype *mem = (atomictype*) array;
+
+    if ( mem[ STACK_HEAD ] != 0 ) {
+
+        return false;
+
+    }
+
+    ORDER_READS();
+    long head = mem[ HEAD ];
+    ORDER_READS();
+    return head == mem[ TAIL ];
+}
+
+
 static sq_item_s deq(
 
     shr_q_s *q,         // pointer to queue
@@ -1305,6 +1349,12 @@ static sq_item_s deq(
 
             long head = array[ HEAD ];
             if (head == array[ TAIL ] ) {
+
+                if ( !confirmed_empty( array ) ) {
+
+                    continue;   // stale read, try again
+
+                }
 
                 release_prev_extents( (shr_base_s*) q );
                 return item;    // queue empty

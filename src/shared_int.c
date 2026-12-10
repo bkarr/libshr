@@ -1061,11 +1061,32 @@ extern long remove_front(
     DWORD before;
     DWORD after;
 
-    if ( ref >= BASE && ref != array[ tail ] ) {
+    /*
+     * The last node of a list must never be removed, and neither may the node
+     * the tail still points at. Two things make that hold on a CPU that can
+     * satisfy independent loads out of order (ARM):
+     *
+     * ORDER_READS() makes the tail read below at least as new as the head
+     * read that produced ref, so the comparison cannot pass on an older tail
+     * that has since been overtaken.
+     *
+     * The self-pointer test covers the next pointer, which may itself be read
+     * stale: a node pointing to itself is, or recently was, the last node.
+     */
+    ORDER_READS();
+
+    if ( ref >= BASE && ref != ( (atomictype*) array )[ tail ] ) {
 
         view_s view = insure_in_range( base, ref );
         array = view.extent->array;
         after.low = array[ ref ];
+
+        if ( after.low == (ulong) ref ) {
+
+            return 0;
+
+        }
+
         before.high = gen;
         after.high = before.high + 1;
         before.low = (ulong) ref;

@@ -253,6 +253,25 @@ static inline char DWCAS(
 #endif
 
 
+/*============================================================================
+    Ordered Reads
+
+    ORDER_READS() makes every later load at least as new as anything this
+    thread has already read. It is needed where a decision compares two
+    separately loaded words, such as HEAD and TAIL.
+
+    x86_64: loads already execute in program order (TSO), so only a compiler
+            barrier is needed to stop loads being merged or moved across it.
+    other:  independent loads may be satisfied out of order (ARM), so a full
+            fence is issued (DMB ISH on ARM64).
+============================================================================*/
+#if defined(__x86_64__) || defined(__i386__)
+    #define ORDER_READS() __asm__ __volatile__("" ::: "memory")
+#else
+    #define ORDER_READS() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+
+
 extern sh_status_e convert_to_status(
     int err                 // errno value
 );
