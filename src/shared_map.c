@@ -335,7 +335,8 @@ static sh_status_e initialize_map_struct(
 static long next_deferred_item(
 
     shr_map_s *map,         // pointer to map
-    long slot
+    long slot,
+    long *size              // out: allocated size of deferred block in slots
 
 )   {
 
@@ -368,7 +369,7 @@ static long next_deferred_item(
         return 0;
     }
 
-    array[ next + SLOT_OFFSET ] = array[ next + SIZE_OFFSET ];
+    *size = array[ next + SIZE_OFFSET ];
     return array[ next + SLOT_OFFSET ];
 }
 
@@ -390,7 +391,8 @@ static long defer_remove(
 
     view_s view = insure_in_range( (shr_base_s*)map, head );
     array = view.extent->array;
-    long data_slot = next_deferred_item( map, head );
+    long size = 0;
+    long data_slot = next_deferred_item( map, head, &size );
 
     if ( data_slot == 0 ) {
 
@@ -400,6 +402,14 @@ static long defer_remove(
     if ( remove_front( (shr_base_s*) map, head, gen, DEFER_HEAD, DEFER_TAIL ) == 0 ) {
 
         return 0;   // try again
+    }
+
+    // The block now belongs to this caller alone. Restore its size header,
+    // which free_data_slots needs and which an index block has overwritten.
+    if ( data_slot >= HDR_END ) {
+
+        view = insure_in_range( (shr_base_s*)map, data_slot );
+        view.extent->array[ data_slot ] = size;
     }
 
     // free queue node
@@ -571,6 +581,35 @@ static void unguard_bucket(
         
 )   {
     ( void ) AFS( &array[ bucket + BKT_ACCESSORS ], 1 );
+}
+
+
+/*
+    move_bucket_guard -- call after the bucket for an operation is recomputed
+
+    Returns an array that is mapped far enough to reach the bucket, and moves
+    the accessor count from the bucket guarded so far to this one, so that the
+    count released at the end is the one that was taken.
+*/
+static long *move_bucket_guard(
+
+    shr_map_s *map,     // pointer to map
+    long *guarded,      // bucket currently guarded, updated on return
+    long bucket         // bucket now in use
+
+)   {
+
+    view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
+    long *array = view.extent->array;
+
+    if ( *guarded != bucket ) {
+
+        unguard_bucket( array, *guarded );
+        guard_bucket( array, bucket );
+        *guarded = bucket;
+    }
+
+    return array;
 }
 
 
@@ -1355,7 +1394,7 @@ static void reindex_bucket(
     // and insuring entire bucket is cleared
     if ( !( array[ bucket ] & 1 ) && counter < BUCKET_COUNT ) {
 
-        for ( int i = 1; i <= BUCKET_COUNT; i++ ) {
+        for ( int i = 0; i < BUCKET_COUNT; i++ ) {
 
             long slot = bucket + PAIR_IDX + ( i * PAIR_IDX_SZ );
             if ( array[ slot ] == 0 ) {
@@ -1813,6 +1852,7 @@ static sm_item_s hash_add(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     while ( true ) {
 
@@ -1820,6 +1860,7 @@ static sm_item_s hash_add(
         
             reindex_indices( map ); 
             bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+            array = move_bucket_guard( map, &guarded, bucket );
         }
      
         long empty = -1;
@@ -1842,6 +1883,7 @@ static sm_item_s hash_add(
             if (result.status == SH_OK) {
 
                 bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+                array = move_bucket_guard( map, &guarded, bucket );
                 continue;
             }
 
@@ -1882,6 +1924,7 @@ static sm_item_s hash_put(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     while ( true ) {
 
@@ -1889,6 +1932,7 @@ static sm_item_s hash_put(
         
             reindex_indices( map ); 
             bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+            array = move_bucket_guard( map, &guarded, bucket );
         }
      
         long empty = 0;
@@ -1929,6 +1973,7 @@ static sm_item_s hash_put(
             if (result.status == SH_OK) {
 
                 bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+                array = move_bucket_guard( map, &guarded, bucket );
                 continue;
             }
 
@@ -1968,6 +2013,7 @@ static sm_item_s hash_delete(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     while ( true ) {
 
@@ -1975,6 +2021,7 @@ static sm_item_s hash_delete(
         
             reindex_indices( map ); 
             bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+            array = move_bucket_guard( map, &guarded, bucket );
         }
      
         long empty = 0;
@@ -2045,14 +2092,17 @@ static sm_item_s hash_find(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     while ( true ) {
 
         if ( is_expanded( map ) ) {
         
             bucket = ( ( hash & ( array[ PREV_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ PREV_IDX ];
+            ( void ) insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
             reindex_bucket(map, bucket ); 
             bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+            array = move_bucket_guard( map, &guarded, bucket );
         }
      
         long empty = 0;
@@ -2099,14 +2149,17 @@ static sm_item_s hash_select_value(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     while ( true ) {
 
         if ( is_expanded( map ) ) {
         
             bucket = ( ( hash & ( array[ PREV_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ PREV_IDX ];
+            ( void ) insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
             reindex_bucket(map, bucket ); 
             bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+            array = move_bucket_guard( map, &guarded, bucket );
         }
      
         long empty = 0;
@@ -2153,11 +2206,13 @@ static sm_item_s hash_update(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     if ( is_expanded( map ) ) {
     
         reindex_indices( map ); 
         bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+        array = move_bucket_guard( map, &guarded, bucket );
     }
  
     long empty = 0;
@@ -2211,14 +2266,17 @@ static sm_item_s hash_value_attr(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     while ( true ) {
 
         if ( is_expanded( map ) ) {
         
             bucket = ( ( hash & ( array[ PREV_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ PREV_IDX ];
+            ( void ) insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
             reindex_bucket(map, bucket ); 
             bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+            array = move_bucket_guard( map, &guarded, bucket );
         }
      
         long empty = 0;
@@ -2261,6 +2319,7 @@ static sm_item_s hash_remove(
     view_s view = insure_in_range( (shr_base_s*)map, bucket + BUCKET_SIZE );
     array = view.extent->array;
     guard_bucket( array, bucket );
+    long guarded = bucket;
 
     while ( true ) {
 
@@ -2268,6 +2327,7 @@ static sm_item_s hash_remove(
         
             reindex_indices( map ); 
             bucket = ( ( hash & ( array[ CRNT_BKT_CNT ] - 1 ) ) * BUCKET_SIZE ) + array[ CURRENT_IDX ];
+            array = move_bucket_guard( map, &guarded, bucket );
         }
      
         long empty = 0;
@@ -2608,6 +2668,7 @@ extern sm_item_s shr_map_add(
     long data_slot = copy_kv_pair( map, key, klength, value, vlength, SH_OBJ_T, &slot_count );
     if ( data_slot < HDR_END ) {
         
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_NOMEM };
     }
 
@@ -2679,6 +2740,7 @@ extern sm_item_s shr_map_addv(
 
     if ( data_slot < HDR_END ) {
         
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_NOMEM };
     }
 
@@ -2913,6 +2975,7 @@ extern sm_item_s shr_map_put(
     long data_slot = copy_kv_pair( map, key, klength, value, vlength, SH_OBJ_T, &slot_count );
     if ( data_slot < HDR_END ) {
         
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_NOMEM };
     }
 
@@ -2985,6 +3048,7 @@ extern sm_item_s shr_map_putv(
 
     if ( data_slot < HDR_END ) {
         
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_NOMEM };
     }
 
@@ -3049,6 +3113,7 @@ extern sm_item_s shr_map_update(
     long data_slot = copy_kv_pair( map, key, klength, value, vlength, SH_OBJ_T, &slot_count );
     if ( data_slot < HDR_END ) {
         
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_NOMEM };
     }
 
@@ -3124,6 +3189,7 @@ extern sm_item_s shr_map_updatev(
 
     if ( data_slot < HDR_END ) {
         
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_NOMEM };
     }
 
@@ -3293,6 +3359,7 @@ extern sh_status_e shr_map_prep(
 
     if ( data_slot < HDR_END ) {
         
+        unguard_map_memory( map );
         return SH_ERR_NOMEM;
     }
 
