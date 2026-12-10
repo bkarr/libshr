@@ -64,7 +64,7 @@ enum shr_map_constants
     BUCKET_COUNT = 20,          // number of items indexable by hash bucket
     PAIR_IDX_SZ = 2,            // size of an entry in slots
     BUCKET_SIZE = 64,           // bucket size in slots, a power of 2 (20 slots spare)
-    MPVERSION = 2,              // map memory layout version
+    MPVERSION = 3,              // map memory layout version
     EVICT_SCAN = 256,           // most buckets scanned for one eviction
     EVICT_SAMPLE = 12,          // entries of a usable size compared by age
     EVICT_TRIES = 8,            // evictions attempted for one allocation
@@ -94,12 +94,33 @@ enum shr_map_bkt_hdr
 
     BITMAP,                 // bitmap of slots in use, and bucket flags
     BTMP_CNTR,              // version counter of bitmap updates
-    TBL_COUNT,              // first bucket of an index only: number of buckets
-    TBL_NEXT,               // first bucket of an index only: index that replaces it
+    BKT_SPARE,              // spare
+    BKT_SPARE2,             // spare
     PAIR_IDX,               // entries: k/v pair slot and token
-    // first bucket of an index only: link in the list of retired indexes,
-    // kept in a spare slot because a late thread may still read the rest
-    DEFER_NEXT = PAIR_IDX + ( 20 * 2 ),
+
+};
+
+
+/*
+    An index is a descriptor block and one or more segments of buckets.  A
+    segment holds a power of 2 of buckets, the same for every segment of an
+    index.  An index is normally one segment; a map at its size limit, which
+    has no single block large enough left, builds an index from smaller ones.
+
+    The descriptor of an index of one segment is not a block of its own: it
+    lies in the spare slots at the end of the first bucket, and its TBL_SIZE
+    is 0 to say so.
+*/
+enum shr_map_tbl
+{
+
+    TBL_SIZE,               // slots allocated to the descriptor
+    TBL_COUNT,              // number of buckets
+    TBL_NEXT,               // index that replaces this one
+    TBL_DEFER,              // link in the list of retired indexes
+    TBL_SHIFT,              // log2 of buckets in a segment
+    TBL_SEGS,               // slot of each segment
+    TBL_INSIDE = 4 + ( 20 * 2 ),    // offset in first bucket of a descriptor kept there
 
 };
 
@@ -113,6 +134,8 @@ enum shr_map_disp
     DEFER_HEAD,             // list of retired indexes waiting to be released
     ACCESSORS,              // count of calls in progress, in all processes
     EVICT_HAND,             // next bucket to scan for an entry to evict
+    GROW_RETRY,             // ID_CNTR value before which growth is not retried
+    PAIR_SLOTS,             // slots allocated to the pairs of live entries
     HDR_END,                // end of map header
 
 };
@@ -347,7 +370,9 @@ static long *reach( shr_map_s *map, long slot, long count );
 static long *locate_bucket( shr_map_s *map, long hash );
 static bool evict_oldest( shr_map_s *map, probe_s *pr );
 static bool evict_for_space( shr_map_s *map, long space, long *reclaimed );
+static void free_index( shr_map_s *map, long tbl );
 static sh_status_e grow_index( shr_map_s *map );
+static long *bucket_at( shr_map_s *map, long *tp, long tbl, long b );
 
 
 /*
@@ -387,19 +412,24 @@ static sh_status_e format_as_map(
     long *array = map->current->array;
 
     array[ MAX_SIZE ] = max_size;
-    view_s view = alloc_new_data( (shr_base_s*)map, BUCKET_SIZE );
-    if ( view.slot < HDR_END ) {
+    view_s seg = alloc_new_data( (shr_base_s*)map, BUCKET_SIZE );
+    if ( seg.slot < HDR_END ) {
 
         return SH_ERR_NOMEM;
     }
 
-    array = view.extent->array;
-    array[ view.slot + BITMAP ] = 0;        // was the allocation size
-    array[ view.slot + BTMP_CNTR ] = 0;
-    array[ view.slot + TBL_COUNT ] = 1;
-    array[ view.slot + TBL_NEXT ] = 0;
-    array[ CURRENT_IDX ] = view.slot;
-    array[ PREV_IDX ] = view.slot;
+    array = seg.extent->array;
+    long desc = seg.slot + TBL_INSIDE;
+    array[ seg.slot + BITMAP ] = 0;         // was the allocation size
+    array[ seg.slot + BTMP_CNTR ] = 0;
+    array[ desc + TBL_SIZE ] = 0;
+    array[ desc + TBL_COUNT ] = 1;
+    array[ desc + TBL_NEXT ] = 0;
+    array[ desc + TBL_DEFER ] = 0;
+    array[ desc + TBL_SHIFT ] = 0;
+    array[ desc + TBL_SEGS ] = seg.slot;
+    array[ CURRENT_IDX ] = desc;
+    array[ PREV_IDX ] = desc;
     srand( time(NULL) );
     array[ SEED ] = rand();
 
@@ -454,6 +484,77 @@ static bool is_valid_map(
 
 
 /*
+    bucket_at -- returns bucket b of an index, or NULL
+*/
+static long *bucket_at(
+
+    shr_map_s *map,     // pointer to map
+    long *tp,           // descriptor of index, as mapped by the caller
+    long tbl,           // index
+    long b              // bucket number, less than the index's count
+
+)   {
+
+    long shift = ALOAD( &tp[ TBL_SHIFT ] );
+    long *sp = &tp[ TBL_SEGS ];     // an index of one segment needs no more
+    if ( ( b >> shift ) != 0 ) {
+
+        sp = reach( map, tbl + TBL_SEGS + ( b >> shift ), 1 );
+        if ( sp == NULL ) {
+
+            return NULL;
+        }
+    }
+
+    long within = b & ( ( 1L << shift ) - 1 );
+    return reach( map, ALOAD( sp ) + ( within * BUCKET_SIZE ), BUCKET_SIZE );
+}
+
+
+/*
+    free_index -- frees an index that no thread can reach
+*/
+static void free_index(
+
+    shr_map_s *map,     // pointer to map
+    long tbl            // index
+
+)   {
+
+    long *tp = reach( map, tbl, TBL_SEGS + 1 );
+    if ( tp == NULL ) {
+
+        return;
+    }
+
+    long shift = tp[ TBL_SHIFT ];
+    long segments = tp[ TBL_COUNT ] >> shift;
+    bool inside = ( tp[ TBL_SIZE ] == 0 );
+
+    for ( long i = 0; i < segments; i++ ) {
+
+        long *sp = reach( map, tbl + TBL_SEGS + i, 1 );
+        if ( sp == NULL || *sp == 0 ) {
+
+            continue;
+        }
+
+        long *seg = reach( map, *sp, BUCKET_SIZE );
+        if ( seg != NULL ) {
+
+            seg[ BITMAP ] = BUCKET_SIZE << shift;   // allocation size
+            ( void ) free_data_slots( (shr_base_s*)map, *sp );
+        }
+    }
+
+    if ( !inside ) {
+
+        ( void ) free_data_slots( (shr_base_s*)map, tbl );
+    }
+}
+
+
+/*
     Deferred release of retired indexes
 
     A retired index cannot be freed at once: a call that started before it
@@ -479,7 +580,7 @@ static void defer_index(
 
 )   {
 
-    long *tp = reach( map, tbl, BUCKET_SIZE );
+    long *tp = reach( map, tbl, TBL_SEGS + 1 );
     if ( tp == NULL ) {
 
         return;
@@ -490,7 +591,7 @@ static void defer_index(
 
     do {
 
-        tp[ DEFER_NEXT ] = next;
+        tp[ TBL_DEFER ] = next;
 
     } while ( !CAS( head, &next, tbl ) );
 }
@@ -515,18 +616,17 @@ static void release_deferred(
 
     while ( tbl != 0 ) {
 
-        long *tp = reach( map, tbl, BUCKET_SIZE );
+        long *tp = reach( map, tbl, TBL_SEGS + 1 );
         if ( tp == NULL ) {
 
             return;
         }
 
-        long next = tp[ DEFER_NEXT ];
+        long next = tp[ TBL_DEFER ];
 
         if ( alone ) {
 
-            tp[ BITMAP ] = tp[ TBL_COUNT ] * BUCKET_SIZE;   // allocation size
-            ( void ) free_data_slots( (shr_base_s*)map, tbl );
+            free_index( map, tbl );
 
         } else {
 
@@ -620,41 +720,29 @@ static inline long entry_tag(
 
     A larger index is paid for with memory that could have held entries, so
     in a map with a size limit growing is not always right.  This estimates
-    how many entries the map will hold when its memory is used up, with and
-    without growing now:
+    how many entries the map holds once its memory is full of pairs like the
+    ones it holds now, with the present index and with the next:
 
-    - staying: what the unused memory can hold, but no more than the index
-      has places, less what full buckets evict as the index fills (nothing
-      up to 60% full, rising to about 9% when every place is expected used)
-    - growing: what the unused memory can hold after the next index has been
-      taken from it and the present one has been given back for pairs
-
-    *unused and *next return the slots never yet allocated and the slots the
-    next index needs.
+    - staying: what memory less the present index can hold, but no more
+      than the index has places, less what full buckets evict as the index
+      fills (nothing up to 60% full, rising to about 9% when every place is
+      expected to be used)
+    - growing: what memory less the next index can hold
 */
 static bool growth_pays(
 
-    shr_map_s *map,             // pointer to map struct
-    long *unused,               // slots never yet allocated
-    long *next                  // slots the next index needs
+    shr_map_s *map              // pointer to map struct
 
 )   {
 
     atomictype *hdr = (atomictype*) map->current->array;
     long cur = ALOAD( &hdr[ CURRENT_IDX ] );
-    long *ct = reach( map, cur, BUCKET_SIZE );
+    long *ct = reach( map, cur, TBL_SEGS + 1 );
 
-    *unused = 0;
-    *next = 0;
     if ( ct == NULL || ALOAD( &hdr[ PREV_IDX ] ) != cur ) {
 
         return true;    // growing already: let the caller help
     }
-
-    long buckets = ALOAD( &ct[ TBL_COUNT ] );
-    long used = ALOAD( &hdr[ DATA_ALLOC ] );
-    *next = buckets * 2 * BUCKET_SIZE;
-    *unused = ( ALOAD( &hdr[ MAX_SIZE ] ) >> SZ_SHIFT ) - used;
 
     long entries = ALOAD( &hdr[ COUNT ] );
     if ( entries < 1 ) {
@@ -662,16 +750,16 @@ static bool growth_pays(
         return false;
     }
 
-    // memory per entry so far, header and index not counted (retired
-    // indexes are, since their memory is reused for pairs)
-    long each = ( used - HDR_END - ( buckets * BUCKET_SIZE ) ) / entries;
+    long each = ALOAD( &hdr[ PAIR_SLOTS ] ) / entries;
     if ( each < 8 ) {
 
         each = 8;
     }
 
+    long buckets = ALOAD( &ct[ TBL_COUNT ] );
+    long memory = ( ALOAD( &hdr[ MAX_SIZE ] ) >> SZ_SHIFT ) - HDR_END;
     long places = buckets * BUCKET_COUNT;
-    long staying = entries + ( *unused / each );
+    long staying = ( memory - ( buckets * BUCKET_SIZE ) ) / each;
     long full = staying * 100 / places;
     if ( staying > places ) {
 
@@ -684,7 +772,7 @@ static bool growth_pays(
         staying -= staying * lost / 100;
     }
 
-    long growing = entries + ( ( *unused - *next + ( buckets * BUCKET_SIZE ) ) / each );
+    long growing = ( memory - ( buckets * 2 * BUCKET_SIZE ) ) / each;
     if ( growing > places * 2 ) {
 
         growing = places * 2;
@@ -697,11 +785,11 @@ static bool growth_pays(
 /*
     grow_before_limit -- grows the index while there is still room for it
 
-    A larger index needs one block of never used memory, and pairs are what
-    use that memory up.  So when a pair is about to leave less than the next
-    index needs, the map decides whether it will want that index, and if so
-    grows at once.  Otherwise the index could not grow later, and entries
-    would be evicted from full buckets while memory was still left.
+    A larger index is best made from one block of never used memory, and
+    pairs are what use that memory up.  So when a pair is about to leave
+    less than the next index needs, the map decides whether it will want
+    that index, and if so grows at once.  Later it could grow only by
+    evicting entries to build the index from smaller blocks.
 */
 static void grow_before_limit(
 
@@ -711,10 +799,8 @@ static void grow_before_limit(
 )   {
 
     atomictype *hdr = (atomictype*) map->current->array;
-
-    // cheap test first: is unused memory close to what the next index needs
     long cur = ALOAD( &hdr[ CURRENT_IDX ] );
-    long *ct = reach( map, cur, BUCKET_SIZE );
+    long *ct = reach( map, cur, TBL_SEGS + 1 );
     if ( ct == NULL || ALOAD( &hdr[ PREV_IDX ] ) != cur ) {
 
         return;
@@ -730,9 +816,7 @@ static void grow_before_limit(
         return;
     }
 
-    long unused;
-    long next;
-    if ( growth_pays( map, &unused, &next ) && unused >= next ) {
+    if ( growth_pays( map ) ) {
 
         ( void ) grow_index( map );
     }
@@ -740,26 +824,22 @@ static void grow_before_limit(
 
 
 /*
-    alloc_pair -- allocates space for a k/v pair
+    alloc_or_evict -- allocates slots, evicting entries if allowed and needed
 
-    A map created with a size limit that has run out of memory makes room by
-    evicting entries whose memory the allocator can reuse for this request.
+    Eviction applies only to a map created with a size limit.  It evicts
+    entries whose memory can be reused for this request.
 */
-static view_s alloc_pair(
+static view_s alloc_or_evict(
 
     shr_map_s *map,             // pointer to map struct
-    long space                  // slots needed
+    long space,                 // slots needed
+    bool evict                  // evict entries if there is no memory
 
 )   {
 
-    if ( map->current->array[ MAX_SIZE ] != 0 ) {
-
-        grow_before_limit( map, space );
-    }
-
     view_s view = alloc_exact_data( (shr_base_s*)map, space );
 
-    if ( map->current->array[ MAX_SIZE ] == 0 ) {
+    if ( !evict || map->current->array[ MAX_SIZE ] == 0 ) {
 
         return view;
     }
@@ -786,6 +866,36 @@ static view_s alloc_pair(
     }
 
     return view;
+}
+
+
+/*
+    alloc_pair -- allocates space for a k/v pair
+*/
+static view_s alloc_pair(
+
+    shr_map_s *map,             // pointer to map struct
+    long space                  // slots needed
+
+)   {
+
+    if ( map->current->array[ MAX_SIZE ] != 0 ) {
+
+        grow_before_limit( map, space );
+    }
+
+    return alloc_or_evict( map, space, true );
+}
+
+
+// slots allocated to the pair of an entry
+static inline long entry_slots(
+
+    long low            // low word of entry
+
+)   {
+
+    return 1L << ( ( low & ENT_CLASS_MASK ) >> ENT_CLASS_SHIFT );
 }
 
 
@@ -1357,15 +1467,15 @@ static sh_status_e migrate_bucket(
 
 )   {
 
-    long *tp = reach( map, tbl, BUCKET_SIZE );
-    long *ob = reach( map, tbl + ( b * BUCKET_SIZE ), BUCKET_SIZE );
+    long *tp = reach( map, tbl, TBL_SEGS + 1 );
+    long *ob = tp == NULL ? NULL : bucket_at( map, tp, tbl, b );
     if ( tp == NULL || ob == NULL ) {
 
         return SH_ERR_NOMEM;
     }
 
     long next = ALOAD( &tp[ TBL_NEXT ] );
-    long *np = reach( map, next, BUCKET_SIZE );
+    long *np = reach( map, next, TBL_SEGS + 1 );
     if ( np == NULL ) {
 
         return SH_ERR_NOMEM;
@@ -1443,7 +1553,8 @@ static sh_status_e migrate_bucket(
         }
 
         long hash = ALOAD( &pp[ HASH ] );
-        long *db = reach( map, next + ( ( hash & ( ncount - 1 ) ) * BUCKET_SIZE ), BUCKET_SIZE );
+        np = reach( map, next, TBL_SEGS + 1 );
+        long *db = np == NULL ? NULL : bucket_at( map, np, next, hash & ( ncount - 1 ) );
         if ( db == NULL ) {
 
             return SH_ERR_NOMEM;
@@ -1528,7 +1639,7 @@ static sh_status_e finish_growth(
         }
     }
 
-    long *tp = reach( map, tbl, BUCKET_SIZE );
+    long *tp = reach( map, tbl, TBL_SEGS + 1 );
     if ( tp == NULL ) {
 
         return SH_ERR_NOMEM;
@@ -1547,6 +1658,90 @@ static sh_status_e finish_growth(
 
 
 /*
+    new_index -- allocates an empty index of count buckets
+
+    The index is made of one segment if a block that large can be had.  If
+    not, and the map has a size limit, it is made of smaller segments, down
+    to one bucket each, from whatever free blocks there are.  Nothing is
+    evicted to build an index: only larger entries could supply the memory,
+    and in a map of mixed sizes they would all be lost to it.
+
+    returns slot of index descriptor, or 0
+*/
+static long new_index(
+
+    shr_map_s *map,     // pointer to map
+    long count          // number of buckets, a power of 2
+
+)   {
+
+    bool limited = ( map->current->array[ MAX_SIZE ] != 0 );
+
+    // one segment, with the descriptor inside it
+    view_s whole = alloc_or_evict( map, count * BUCKET_SIZE, false );
+    if ( whole.slot >= HDR_END ) {
+
+        long *seg = whole.extent->array + whole.slot;
+        seg[ BITMAP ] = 0;                  // was the allocation size
+        seg[ TBL_INSIDE + TBL_SIZE ] = 0;
+        seg[ TBL_INSIDE + TBL_COUNT ] = count;
+        seg[ TBL_INSIDE + TBL_NEXT ] = 0;
+        seg[ TBL_INSIDE + TBL_DEFER ] = 0;
+        seg[ TBL_INSIDE + TBL_SHIFT ] = __builtin_ctzl( count );
+        seg[ TBL_INSIDE + TBL_SEGS ] = whole.slot;
+        return whole.slot + TBL_INSIDE;
+    }
+
+    for ( long shift = __builtin_ctzl( count ) - 1; limited && shift >= 0; shift-- ) {
+
+        long segments = count >> shift;
+        bool evict = false;
+        view_s desc = alloc_or_evict( map, TBL_SEGS + segments, evict );
+
+        if ( desc.slot >= HDR_END ) {
+
+            // freshly allocated blocks are zero past their first slot
+            long tbl = desc.slot;
+            long *tp = desc.extent->array + tbl;
+            tp[ TBL_COUNT ] = count;
+            tp[ TBL_SHIFT ] = shift;
+            long done = 0;
+
+            while ( done < segments ) {
+
+                view_s seg = alloc_or_evict( map, BUCKET_SIZE << shift, evict );
+                if ( seg.slot < HDR_END ) {
+
+                    break;
+                }
+
+                seg.extent->array[ seg.slot + BITMAP ] = 0;     // was the allocation size
+                long *sp = reach( map, tbl + TBL_SEGS + done, 1 );
+                if ( sp == NULL ) {
+
+                    seg.extent->array[ seg.slot + BITMAP ] = BUCKET_SIZE << shift;
+                    ( void ) free_data_slots( (shr_base_s*)map, seg.slot );
+                    break;
+                }
+
+                *sp = seg.slot;
+                done++;
+            }
+
+            if ( done == segments ) {
+
+                return tbl;
+            }
+
+            free_index( map, tbl );
+        }
+    }
+
+    return 0;
+}
+
+
+/*
     grow_index -- doubles the index, or helps a growth already in progress
 
     returns SH_OK if the caller should look again, SH_ERR_NOMEM if the index
@@ -1561,7 +1756,7 @@ static sh_status_e grow_index(
     long *hdr = map->current->array;
     long cur = ALOAD( &hdr[ CURRENT_IDX ] );
     long prev = ALOAD( &hdr[ PREV_IDX ] );
-    long *ct = reach( map, cur, BUCKET_SIZE );
+    long *ct = reach( map, cur, TBL_SEGS + 1 );
     if ( ct == NULL ) {
 
         return SH_ERR_NOMEM;
@@ -1571,7 +1766,7 @@ static sh_status_e grow_index(
 
     if ( prev != cur ) {
 
-        long *pt = reach( map, prev, BUCKET_SIZE );
+        long *pt = reach( map, prev, TBL_SEGS + 1 );
         if ( pt == NULL ) {
 
             return SH_ERR_NOMEM;
@@ -1590,27 +1785,33 @@ static sh_status_e grow_index(
 
     if ( next == 0 ) {
 
-        long slots = count * 2 * BUCKET_SIZE;
-        view_s view = alloc_exact_data( (shr_base_s*)map, slots );
-        if ( view.slot < HDR_END ) {
+        atomictype *hdr = (atomictype*) map->current->array;
+        bool limited = ( hdr[ MAX_SIZE ] != 0 );
+
+        // a map at its limit that could not grow waits a while to try again
+        if ( limited && ALOAD( &hdr[ ID_CNTR ] ) < ALOAD( &hdr[ GROW_RETRY ] ) ) {
 
             return SH_ERR_NOMEM;
         }
 
-        long *nt = view.extent->array + view.slot;
-        long allocated = nt[ BITMAP ];      // allocation size, kept for free
-        nt[ BITMAP ] = 0;
-        nt[ BTMP_CNTR ] = 0;
-        nt[ TBL_COUNT ] = count * 2;
-        nt[ TBL_NEXT ] = 0;
+        long made = new_index( map, count * 2 );
+        if ( made == 0 ) {
 
-        ct = reach( map, cur, BUCKET_SIZE );
+            if ( limited ) {
+
+                hdr = (atomictype*) map->current->array;
+                hdr[ GROW_RETRY ] = ALOAD( &hdr[ ID_CNTR ] ) + ( count * BUCKET_COUNT );
+            }
+
+            return SH_ERR_NOMEM;
+        }
+
+        ct = reach( map, cur, TBL_SEGS + 1 );
         long none = 0;
-        if ( ct == NULL || !CAS( (atomictype*) &ct[ TBL_NEXT ], &none, view.slot ) ) {
+        if ( ct == NULL || !CAS( (atomictype*) &ct[ TBL_NEXT ], &none, made ) ) {
 
-            // another thread installed a table first; this one was never visible
-            nt[ BITMAP ] = allocated;
-            ( void ) free_data_slots( (shr_base_s*)map, view.slot );
+            // another thread installed an index first; this one was never visible
+            free_index( map, made );
         }
 
         if ( ct == NULL ) {
@@ -1643,7 +1844,7 @@ static long *locate_bucket(
         long *hdr = map->current->array;
         long cur = ALOAD( &hdr[ CURRENT_IDX ] );
         long prev = ALOAD( &hdr[ PREV_IDX ] );
-        long *ct = reach( map, cur, BUCKET_SIZE );
+        long *ct = reach( map, cur, TBL_SEGS + 1 );
         if ( ct == NULL ) {
 
             return NULL;
@@ -1653,7 +1854,7 @@ static long *locate_bucket(
 
         if ( prev != cur ) {
 
-            long *pt = reach( map, prev, BUCKET_SIZE );
+            long *pt = reach( map, prev, TBL_SEGS + 1 );
             if ( pt == NULL ) {
 
                 return NULL;
@@ -1671,7 +1872,8 @@ static long *locate_bucket(
             }
         }
 
-        return reach( map, cur + ( ( hash & ( count - 1 ) ) * BUCKET_SIZE ), BUCKET_SIZE );
+        ct = reach( map, cur, TBL_SEGS + 1 );
+        return ct == NULL ? NULL : bucket_at( map, ct, cur, hash & ( count - 1 ) );
     }
 }
 
@@ -1688,6 +1890,7 @@ static void retire_entry(
 )   {
 
     ( void ) AFS( &map->current->array[ COUNT ], 1 );
+    ( void ) AFS( &map->current->array[ PAIR_SLOTS ], entry_slots( pr->seen.low ) );
     if ( release ) {
 
         ( void ) free_data_slots( (shr_base_s*)map, pr->pair );
@@ -1731,6 +1934,7 @@ static bool evict_oldest(
 )   {
 
     long oldest = LONG_MAX;
+    bool moving = false;
     probe_s victim = *pr;
     victim.index = -1;
 
@@ -1744,6 +1948,11 @@ static bool evict_oldest(
         long *ent = &pr->bkt[ PAIR_IDX + ( i * PAIR_IDX_SZ ) ];
         long lo = ALOAD( &ent[ 0 ] );
         long hi = ALOAD( &ent[ 1 ] );
+
+        if ( lo & ENT_FROZEN ) {
+
+            moving = true;
+        }
 
         if ( lo == 0 || ( lo & ( ENT_DEAD | ENT_FROZEN ) ) || hi >= oldest ) {
 
@@ -1760,7 +1969,8 @@ static bool evict_oldest(
 
     if ( victim.index < 0 ) {
 
-        return false;
+        // entries being moved to a larger index: the caller looks again
+        return moving;
     }
 
     if ( !same_word( pr ) ) {
@@ -1819,7 +2029,7 @@ static bool evict_for_space(
 
     long high = low + 2;
     atomictype *hdr = (atomictype*) map->current->array;
-    long *ct = reach( map, ALOAD( &hdr[ CURRENT_IDX ] ), BUCKET_SIZE );
+    long *ct = reach( map, ALOAD( &hdr[ CURRENT_IDX ] ), TBL_SEGS + 1 );
     if ( ct == NULL ) {
 
         return false;
@@ -1830,6 +2040,7 @@ static bool evict_for_space(
     long oldest = LONG_MAX;
     long oldest_large = LONG_MAX;
     int sampled = 0;
+    bool moving = false;
     probe_s victim = { .index = -1 };
     probe_s large = { .index = -1 };
 
@@ -1848,8 +2059,15 @@ static bool evict_for_space(
         pr.word.high = ALOAD( &pr.bkt[ BTMP_CNTR ] );
         if ( pr.word.low & BKT_FROZEN ) {
 
+            moving = true;
             continue;
         }
+
+        probe_s was_victim = victim;
+        probe_s was_large = large;
+        long was_oldest = oldest;
+        long was_oldest_large = oldest_large;
+        int was_sampled = sampled;
 
         for ( int i = 0; i < BUCKET_COUNT; i++ ) {
 
@@ -1860,6 +2078,11 @@ static bool evict_for_space(
 
             long *ent = &pr.bkt[ PAIR_IDX + ( i * PAIR_IDX_SZ ) ];
             long lo = ALOAD( &ent[ 0 ] );
+            if ( lo & ENT_FROZEN ) {
+
+                moving = true;
+            }
+
             if ( lo == 0 || ( lo & ( ENT_DEAD | ENT_FROZEN ) ) ) {
 
                 continue;
@@ -1899,6 +2122,19 @@ static bool evict_for_space(
                 keep->pair = lo & ENT_SLOT_MASK;
             }
         }
+
+        // entries count only if the bucket did not change while it was
+        // read: then each was published where it was seen (R3), and since
+        // tokens are not reused it is enough later that its word is unchanged
+        if ( !same_word( &pr ) ) {
+
+            victim = was_victim;
+            large = was_large;
+            oldest = was_oldest;
+            oldest_large = was_oldest_large;
+            sampled = was_sampled;
+            moving = true;
+        }
     }
 
     if ( victim.index < 0 ) {
@@ -1908,19 +2144,16 @@ static bool evict_for_space(
 
     if ( victim.index < 0 ) {
 
-        return false;
+        // entries being moved to a larger index: the caller tries again
+        return moving;
     }
 
-    // the entry must still be published where it was seen (R3)
-    if ( same_word( &victim ) ) {
+    DWORD before = victim.seen;
+    DWORD after = { .low = victim.seen.low | ENT_DEAD, .high = victim.seen.high };
+    if ( DWCAS( (DWORD*) victim.ent, &before, after ) ) {
 
-        DWORD before = victim.seen;
-        DWORD after = { .low = victim.seen.low | ENT_DEAD, .high = victim.seen.high };
-        if ( DWCAS( (DWORD*) victim.ent, &before, after ) ) {
-
-            retire_entry( map, &victim, false );
-            *reclaimed = victim.pair;
-        }
+        retire_entry( map, &victim, false );
+        *reclaimed = victim.pair;
     }
 
     return true;
@@ -2006,6 +2239,8 @@ static sm_item_s map_store(
                 continue;
             }
 
+            ( void ) AFA( &map->current->array[ PAIR_SLOTS ],
+                          ( 1L << class ) - entry_slots( pr.seen.low ) );
             ( void ) free_data_slots( (shr_base_s*)map, pr.pair );
             old.token = entry.high;
             return old;
@@ -2044,10 +2279,8 @@ static sm_item_s map_store(
         if ( claimed < 0 ) {
 
             // a map with a size limit grows only if that holds more entries
-            long unused;
-            long next;
             bool limited = ( map->current->array[ MAX_SIZE ] != 0 );
-            if ( ( !limited || growth_pays( map, &unused, &next ) ) &&
+            if ( ( !limited || growth_pays( map ) ) &&
                  grow_index( map ) == SH_OK ) {
 
                 continue;
@@ -2068,6 +2301,7 @@ static sm_item_s map_store(
         if ( DWCAS( (DWORD*) &bkt[ BITMAP ], &before, after ) ) {
 
             ( void ) AFA( &map->current->array[ COUNT ], 1 );
+            ( void ) AFA( &map->current->array[ PAIR_SLOTS ], 1L << class );
             result.status = SH_OK;
             result.token = entry.high;
             return result;
