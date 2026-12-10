@@ -218,10 +218,11 @@ what a compiler may do with racy plain accesses.
 
 ## Shared map (proposed protocol)
 
-`shared_map.qnt` is a design model. It does not describe `src/shared_map.c`
-as it is; it describes the bucket and growth protocol that code would be
-rewritten to follow, so the protocol can be checked first. The rules (R1 to
-R6) are listed at the top of the file. In short:
+`shared_map.qnt` is a design model, written before the code: it describes
+the bucket and growth protocol that the core of `src/shared_map.c` now
+follows (`probe`, `fetch_pair`, `map_store`, `map_take`, `map_lookup`,
+`migrate_bucket`). The rules (R1 to R6) are listed at the top of the file
+and again above those functions. In short:
 
 - a slot is published only by a CAS on the bucket word `(bitmap, version)`
 - the slot word `(pair, token)` decides an entry's value and its death;
@@ -229,6 +230,9 @@ R6) are listed at the top of the file. In short:
 - a hit is acted on only after re-reading the bucket word
 - readers copy and then validate; pairs are freed at once, with no accessor
   counts
+- a key comparison that does *not* match is trusted only if the slot word is
+  unchanged afterwards (R4b): the block may have been freed and reused for
+  another key while the key it was compared with is still in the map
 - growth freezes the old bucket word, freezes each slot, copies old slot `i`
   to destination slot `i`, then marks the bucket done; any number of
   helpers may do this at once
@@ -250,14 +254,15 @@ All configurations below were checked exhaustively with TLC and hold:
 |--------------------|----------------------------------------------------|--------|
 | `map_churn`        | remove+add, put, get on one key; slots are reused  | 85k    |
 | `map_add_add`      | two adds of one key, a remove and a get            | 18k    |
-| `map_grow_get`     | growth against two gets                            | 14k    |
-| `map_grow_put`     | growth against a replace of a key being moved      | 34k    |
-| `map_grow_remove`  | growth against a remove of a key being moved       | 23k    |
-| `map_grow_grow`    | two growers, so migration is helped                | 38k    |
-| `map_grow_twice`   | two successive growths, one slot per bucket        | 149k   |
+| `map_reuse`        | a replace frees a pair that an add of another key reuses, against a get | 8k |
+| `map_grow_get`     | growth against two gets                            | 17k    |
+| `map_grow_put`     | growth against a replace of a key being moved      | 37k    |
+| `map_grow_remove`  | growth against a remove of a key being moved       | 26k    |
+| `map_grow_grow`    | two growers, so migration is helped                | 53k    |
+| `map_grow_twice`   | two successive growths, one slot per bucket        | 150k   |
 | `map_nomem`        | no table left to grow into                         | 1k     |
-| `map_grow_3`       | two helpers and a remove of a moved key            | 15.7M  |
-| `map_grow_3put`    | two helpers and a replace of a moved key           | 32.6M  |
+| `map_grow_3`       | two helpers and a remove of a moved key            | 23.7M  |
+| `map_grow_3put`    | two helpers and a replace of a moved key           | 46.1M  |
 
 Each rule removed in turn fails, which shows the model can see its absence:
 
@@ -267,6 +272,11 @@ Each rule removed in turn fails, which shows the model can see its absence:
 | `map_done_first`    | R5c read destination word, then check done | `noDangling`, `matchesSpec`, `noLeak` |
 | `map_no_validate`   | R3 re-read the bucket word on a hit    | `matchesSpec`, `noFault`  |
 | `map_no_help`       | R6 migrate the old bucket first        | `noFault` (wrong get result) |
+| `map_no_mismatch_check` | R4b re-read the slot after a key mismatch | `noFault` (present key reported absent) |
+
+R4b was found while writing the C: the first version of the model had no
+configuration in which a second key reused a freed pair, so the gap was
+invisible. `map_reuse` is that configuration.
 
 Three witnesses (`neverGrown`, `neverQuiet`, `neverWithdrawn`) are expected
 to be violated; they confirm that growth completes, every call returns, and
@@ -276,8 +286,11 @@ Limits of this model:
 
 - at most 3 processes, 2 slots per bucket and 3 tables; buckets of 20 slots
   and long runs are not covered
-- sequentially consistent; the C will need ordered reads of each two-word
-  value, as in `weak_mem.qnt`
+- sequentially consistent; see the next section for weak memory
+- the C differs in ways the model does not cover: entries carry a hash tag,
+  the destination bucket of a moved entry comes from the hash stored in the
+  pair, a bucket holds 20 entries, and retired tables are released through
+  a deferred list guarded by a count of calls in progress
 - the allocator, table allocation and extent growth are not modelled
 - `update` / `delete` with a caller's token, vectors, eviction and
   zero-copy handles are not modelled
@@ -304,15 +317,19 @@ With every load ordered, `safety` holds:
 | `wmap_churn`       | remove+add against a get, one key                | 2.7k   |
 | `wmap_churn3`      | remove+add, put, get on one key                  | 15.3M  |
 | `wmap_add_add`     | two adds of one key and a remove                 | 260k   |
-| `wmap_grow_get`    | growth against two gets                          | 1.7M   |
-| `wmap_grow_put`    | growth against a replace of a key being moved    | 10.0M  |
-| `wmap_grow_remove` | growth against a remove of a key being moved     | 4.7M   |
-| `wmap_grow_grow`   | two growers                                      | 7.1M   |
-| `wmap_grow_3`      | two helpers and a remove of a moved key          | bounded: 24.7M, 25 min, not finished |
+| `wmap_reuse`       | a freed pair reused for another key, against a get | 110k |
+| `wmap_grow_get`    | growth against two gets                          | 2.1M   |
+| `wmap_grow_put`    | growth against a replace of a key being moved    | 11.3M  |
+| `wmap_grow_remove` | growth against a remove of a key being moved     | 5.3M   |
+| `wmap_grow_grow`   | two growers                                      | 9.3M   |
+| `wmap_grow_3`      | two helpers and a remove of a moved key          | bounded: 24.7M, 25 min, not finished (run before R4b was added) |
 
 Torn reads need no extra re-read: the version in the bucket word only grows
 and tokens are never reused, so a torn value can neither validate nor match
 a DWCAS.
+
+The plain-load results below were run before R4b was added; R4b only adds
+checks, so the failures stand, but the "holds" cells have not been re-run.
 
 With every load plain, `wmap_churn_plain`, `wmap_churn3_plain` and
 `wmap_grow_remove_plain` fail (a get returns a value the key never had, or

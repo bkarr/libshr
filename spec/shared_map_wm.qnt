@@ -205,8 +205,8 @@ module shared_map_wm {
     else if (pc == "SCh") (SHI(me.c, b, me.i), me.cv, "slot")
     else if (pc == "SK") (if (okPair(me.fp)) PKEY(me.fp) else NOLOC, me.fpv, "pair")
     else if (pc == "GV") (if (okPair(me.fp)) PVAL(me.fp) else NOLOC, me.fpv, "pair")
-    else if (pc == "GS") (SLO(me.c, b, me.i), me.cv, "valid")
-    else if (pc == "GSh") (SHI(me.c, b, me.i), me.cv, "valid")
+    else if (pc == "GS" or pc == "SV") (SLO(me.c, b, me.i), me.cv, "valid")
+    else if (pc == "GSh" or pc == "SVh") (SHI(me.c, b, me.i), me.cv, "valid")
     else if (pc == "HW" or pc == "MW") (WLO(me.c, b), me.cv, "valid")
     else if (pc == "HWh" or pc == "MWh") (WHI(me.c, b), me.cv, "valid")
     else if (pc == "M1") {
@@ -359,7 +359,12 @@ module shared_map_wm {
       if (isLoad and v == me.key)
         s0.upd(p, { ...me, pc: if (op == "get") "GV" else if (op == "add") "GS" else "HW" })
       else
-        s0.upd(p, { ...me, pc: "SC", i: me.i + 1 })
+        // R4b: a mismatch counts only if the slot is unchanged
+        s0.upd(p, { ...me, pc: "SV" })
+    else if (pc == "SV")
+      s0.upd(p, { ...me, pc: if (v == me.flo) "SVh" else "B0" })
+    else if (pc == "SVh")
+      s0.upd(p, if (v == me.ft) { ...me, pc: "SC", i: me.i + 1 } else { ...me, pc: "B0" })
 
     // ---- hit ----------------------------------------------------------
     else if (pc == "GV")
@@ -692,6 +697,13 @@ module wmap_grow_3 {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }],
                [{ op: "remove", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1], PLAIN = Set(), KMAX = 8).*
+}
+
+module wmap_reuse {
+  import shared_map_wm(
+    SCRIPTS = [[{ op: "put", key: 0 }], [{ op: "add", key: 1 }],
+               [{ op: "get", key: 0 }]],
+    CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0], PLAIN = Set(), KMAX = 8).*
 }
 
 // ---------------------------------------------------------------------

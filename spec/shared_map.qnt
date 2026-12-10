@@ -34,6 +34,11 @@
 //       (pair, token) and the bucket word must be unchanged.  Pairs are
 //       freed immediately; there are no accessor counts.
 //
+//   R4b A key comparison that does NOT match is trusted only if the slot
+//       still holds the same (pair, token) afterwards.  The block may have
+//       been freed and reused for another key in between, and the key it
+//       was compared with may still be in the map under a new pair.
+//
 //   R5  Growth.  A new table is installed with a CAS on `cur`.  Each bucket
 //       of the old table is then migrated by any number of helpers:
 //         a. freeze the bucket word (no bit can change afterwards)
@@ -84,6 +89,7 @@ module shared_map {
   const READ_THEN_DONE: bool  // R5c order: read destination word, then check done
   const VALIDATE_WORD: bool   // R3
   const HELP_FIRST: bool      // R6
+  const CHECK_MISMATCH: bool  // R4b
 
   type Slot = { pair: int, tok: int, st: str, hk: int }   // st: E L D F
   type Word = { bits: Set[int], ver: int, frozen: bool, done: bool }
@@ -262,7 +268,17 @@ module shared_map {
         s.upd(p, { ...me, pc: if (op == "get") "GV" else if (op == "add") "AS"
                               else if (VALIDATE_WORD) "HW" else "HX" })
       else
+        // not this key: but the block may have been freed and reused since
+        // the slot was read, so the slot must still hold the same entry
+        s.upd(p, if (CHECK_MISMATCH) { ...me, pc: "SV" }
+                 else { ...me, pc: "SC", i: me.i + 1 })
+    else if (pc == "SV") {
+      val x = s.slots.get(sl)
+      if (x.st == "L" and x.pair == me.fp and x.tok == me.ft)
         s.upd(p, { ...me, pc: "SC", i: me.i + 1 })
+      else
+        s.upd(p, { ...me, pc: "B0" })
+    }
 
     // ---- hit ----------------------------------------------------------
     else if (pc == "GV")
@@ -571,7 +587,7 @@ module map_churn {
                [{ op: "put", key: 0 }],
                [{ op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // two adders of the same key and a remover
@@ -580,7 +596,7 @@ module map_add_add {
     SCRIPTS = [[{ op: "add", key: 0 }], [{ op: "add", key: 0 }],
                [{ op: "remove", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // growth against a reader
@@ -589,7 +605,7 @@ module map_grow_get {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "get", key: 0 }, { op: "get", key: 2 }]],
     CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // growth against a replace of a key being moved
@@ -598,7 +614,7 @@ module map_grow_put {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "put", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // growth against a remove of a key being moved
@@ -607,7 +623,7 @@ module map_grow_remove {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "remove", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // two growers, so migration is helped
@@ -615,7 +631,7 @@ module map_grow_grow {
   import shared_map(
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // two helpers and a remover of a moved key
@@ -624,7 +640,7 @@ module map_grow_3 {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }],
                [{ op: "remove", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // two helpers and a replace of a moved key
@@ -633,7 +649,7 @@ module map_grow_3put {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }],
                [{ op: "put", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 5, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // two successive growths (1 -> 2 -> 4 buckets) with one slot per bucket
@@ -642,7 +658,7 @@ module map_grow_twice {
     SCRIPTS = [[{ op: "add", key: 1 }, { op: "add", key: 2 }],
                [{ op: "put", key: 0 }, { op: "get", key: 0 }]],
     CAP = 1, TABLES = 3, PAIRS = 4, INIT = [0],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // no table left to grow into
@@ -650,7 +666,7 @@ module map_nomem {
   import shared_map(
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }, { op: "get", key: 1 }]],
     CAP = 2, TABLES = 1, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // ---------------------------------------------------------------------
@@ -663,7 +679,7 @@ module map_no_freeze_put {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "put", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = false, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = false, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // R5c order reversed: a slow helper can bring back a removed key
@@ -672,7 +688,7 @@ module map_done_first {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }],
                [{ op: "remove", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = false, VALIDATE_WORD = true, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = false, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // R3 off: acting on a slot that was recycled and claimed but not published
@@ -682,7 +698,7 @@ module map_no_validate {
                [{ op: "put", key: 0 }],
                [{ op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = false, HELP_FIRST = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = false, HELP_FIRST = true, CHECK_MISMATCH = true).*
 }
 
 // R6 off: working in the new table before the old bucket has been moved
@@ -691,5 +707,25 @@ module map_no_help {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "get", key: 0 }, { op: "get", key: 2 }]],
     CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = false).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = false, CHECK_MISMATCH = true).*
+}
+
+// a replace frees a pair that an add of a different key then reuses, while
+// a get of the first key is comparing keys
+module map_reuse {
+  import shared_map(
+    SCRIPTS = [[{ op: "put", key: 0 }], [{ op: "add", key: 1 }],
+               [{ op: "get", key: 0 }]],
+    CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true).*
+}
+
+// R4b off: a false "not this key" from a reused block
+module map_no_mismatch_check {
+  import shared_map(
+    SCRIPTS = [[{ op: "put", key: 0 }], [{ op: "add", key: 1 }],
+               [{ op: "get", key: 0 }]],
+    CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true,
+    CHECK_MISMATCH = false).*
 }
