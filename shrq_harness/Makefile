@@ -4,7 +4,10 @@ SHELL = /bin/sh
 
 CC = gcc
 EXE = shrq_harness
-LIB = -L../lib -l:libshr.a -lrt -lpthread
+LIB = -L../lib -l:libshr.a -lrt -lpthread -latomic
+
+# Architecture detection
+UNAME_M := $(shell uname -m)
 
 all: all64
 

@@ -45,10 +45,6 @@ enum shr_int_constants
 };
 
 
-// static null value for use in CAS
-static void *null = NULL;
-
-
 /*
     convert_to_status -- converts errno value to sh_status_e value
 
@@ -548,7 +544,17 @@ extern view_s resize_extent(
     // update current extent
     extent_s *tail = view.extent;
 
-    if ( CAS( (long*) &tail->next, (long*) &null, (long) next ) ) {
+    /*
+     * Expected value MUST be a per-call stack local: CAS() writes the current
+     * value back into *expected on failure. A shared/global expected variable
+     * gets clobbered when concurrent threads sharing one handle race to grow
+     * the same queue, corrupting subsequent resizes (drives base->current to
+     * NULL -> SEGV). Inter-process producers each have a private handle and
+     * never contend here, which is why this stayed latent. See regression
+     * harness in token_monitor/volume_test3.py.
+     */
+    void *expected_next = NULL;
+    if ( CAS( (long*) &tail->next, (long*) &expected_next, (long) next ) ) {
 
         (void) CAS( (long*) &base->current, (long*) &tail, (long) next );
 
@@ -634,19 +640,40 @@ extern view_s expand(
         (void) CAS( &array[ EXPAND_SIZE ], &prev, size );
     }
 
-    // attempt to extend shared memory
-    while ( ftruncate( base->fd, array[ EXPAND_SIZE ] ) < 0 ) {
+    // Grow the backing file. Use posix_fallocate, which is GROW-ONLY: it never
+    // shrinks a file that is already large enough. Plain ftruncate is absolute,
+    // so a thread that evaluated a stale-smaller EXPAND_SIZE could shrink the
+    // file below a SIZE another thread already published, leaving an extent
+    // mapped past end-of-file -> SIGBUS on access. The queue never shrinks, so
+    // grow-only is correct. Capture the target so SIZE is published only up to
+    // what THIS call actually grew the file to.
+    long target = array[ EXPAND_SIZE ];
+    int frc;
+    while ( ( frc = posix_fallocate( base->fd, 0, target ) ) == EINTR ) {
+        ; /* interrupted -- retry */
+    }
+    if ( frc != 0 ) {
 
-        if ( errno != EINTR ) {
+        view.status = SH_ERR_NOMEM;
+        return view;
 
-            view.status = SH_ERR_NOMEM;
-            return view;
-        }
     }
 
-    // attempt to update size with reallocated value
-    prev >>= SZ_SHIFT;
-    (void) CAS( &array[ SIZE ], &prev, array[ EXPAND_SIZE ] >> SZ_SHIFT );
+    // Publish SIZE only up to what we grew the file to. The file is now >=
+    // target and never shrinks, so SIZE stays <= the real file size for every
+    // concurrent expander -- no extent is ever mapped beyond end-of-file.
+    long tslots = target >> SZ_SHIFT;
+    long sprev = array[ SIZE ];
+    while ( sprev < tslots ) {
+
+        if ( CAS( &array[ SIZE ], &sprev, tslots ) ) {
+
+            break;
+
+        }
+        SPIN_PAUSE();
+
+    }
 
     if ( extent->slots != array[ SIZE ] ) {
 
@@ -679,18 +706,34 @@ extern view_s insure_in_range(
     assert(base != NULL);
     assert(slot > 0);
 
-    if ( slot < base->current->slots ) {
+    extent_s *current = base->current;
 
-        return (view_s) { .status = SH_OK, .slot = slot, .extent = base->current };
+    /*
+     * Loop until the slot fits. One call to resize_extent is not enough: when
+     * threads share a handle, resize_extent can return an extent that another
+     * thread mapped from an older, smaller array[ SIZE ], which may still be
+     * too short for this slot.
+     */
+    while ( slot >= current->slots ) {
+
+        view_s view = resize_extent( base, current );
+        if ( view.status != SH_OK ) {
+
+            return view;
+
+        }
+
+        if ( view.extent == current ) {
+
+            // extent already matches array[ SIZE ], so slot is not a valid index
+            return (view_s) { .status = SH_ERR_NOMEM, .slot = 0, .extent = current };
+
+        }
+
+        current = view.extent;
     }
 
-    view_s view = resize_extent( base, base->current) ;
-    if ( view.status == SH_OK ) {
-
-        view.slot = slot;
-    }
-
-    return view;
+    return (view_s) { .status = SH_OK, .slot = slot, .extent = current };
 }
 
 
@@ -761,7 +804,7 @@ extern bool set_flag(
     assert(array != NULL);
     assert(indicator != 0);
 
-    volatile long prev = (volatile long) array[ FLAGS ];
+    long prev = array[ FLAGS ];
 
     while ( !( prev & indicator ) ) {
 
@@ -770,7 +813,8 @@ extern bool set_flag(
             return true;
         }
 
-        prev = (volatile long) array[ FLAGS ];
+        SPIN_PAUSE();
+        prev = array[ FLAGS ];
     }
 
     return false;
@@ -800,7 +844,7 @@ extern bool clear_flag(
     assert(indicator != 0);
 
     long mask = ~indicator;
-    volatile long prev = (volatile long) array[ FLAGS ];
+    long prev = array[ FLAGS ];
 
     while ( prev & indicator ) {
 
@@ -809,7 +853,8 @@ extern bool clear_flag(
             return true;
         }
 
-        prev = (volatile long) array[ FLAGS ];
+        SPIN_PAUSE();
+        prev = array[ FLAGS ];
     }
 
     return false;
@@ -839,6 +884,7 @@ extern void update_buffer_size(
             break;
         }
 
+        SPIN_PAUSE();
         buff_sz = array[ BUFFER ];
     }
 }
@@ -869,10 +915,10 @@ extern void add_end(
 
     while( true ) {
 
-        DWORD tail_before = *( (DWORD * volatile) &array[ tail ] );
+        DWORD tail_before = *( (DWORD *) &array[ tail ] );
         long next = tail_before.low;
         view_s view = insure_in_range( base, next );
-        array = (atomictype * volatile) view.extent->array;
+        array = (atomictype *) view.extent->array;
 
         if ( tail_before.low == array[ next ] ) {
 
@@ -887,6 +933,8 @@ extern void add_end(
             DWORD tail_after = *( (DWORD* volatile) &array[ next ] );
             (void) DWCAS( (DWORD*) &array[ tail ], &tail_before, tail_after );
         }
+
+        SPIN_PAUSE();
     }
 }
 
@@ -914,15 +962,36 @@ extern long remove_front(
 
     assert(base != NULL);
 
-    volatile long * volatile array = base->current->array;
+    long *array = base->current->array;
     DWORD before;
     DWORD after;
 
-    if ( ref >= BASE && ref != array[ tail ] ) {
+    /*
+     * The last node of a list must never be removed, and neither may the node
+     * the tail still points at. Two things make that hold on a CPU that can
+     * satisfy independent loads out of order (ARM):
+     *
+     * ORDER_READS() makes the tail read below at least as new as the head
+     * read that produced ref, so the comparison cannot pass on an older tail
+     * that has since been overtaken.
+     *
+     * The self-pointer test covers the next pointer, which may itself be read
+     * stale: a node pointing to itself is, or recently was, the last node.
+     */
+    ORDER_READS();
+
+    if ( ref >= BASE && ref != ( (atomictype*) array )[ tail ] ) {
 
         view_s view = insure_in_range( base, ref );
         array = view.extent->array;
         after.low = array[ ref ];
+
+        if ( after.low == (ulong) ref ) {
+
+            return 0;
+
+        }
+
         before.high = gen;
         after.high = before.high + 1;
         before.low = (ulong) ref;
@@ -972,6 +1041,7 @@ extern view_s alloc_new_data(
             return view;
         }
 
+        SPIN_PAUSE();
         view.extent = base->current;
         array = view.extent->array;
         node_alloc = array[ DATA_ALLOC ];
@@ -1065,15 +1135,22 @@ extern sh_status_e free_data_slots(
 
     DWORD after = { .low = slot };
 
-    do {
-        
+    while (true) {
+
         // point current memory at next allocation
         array[ slot + 1 ] = array[ bucket + 1 ];
         array[ slot ] = array[ bucket ];
         // init next bucket value
         after.high = array[ slot + 1 ] + 1;
 
-    } while ( !DWCAS( (DWORD*) &array[ bucket ], (DWORD*) &array[ slot ], after ) ); // push down stack
+        if ( DWCAS( (DWORD*) &array[ bucket ], (DWORD*) &array[ slot ], after ) ) {
+
+            break; // push down stack succeeded
+
+        }
+
+        SPIN_PAUSE();
+    }
 
     return SH_OK;
 }
@@ -1138,7 +1215,7 @@ static long lookup_freed_data(
 
     long *array = base->current->array;
 
-    do {
+    while (true) {
 
         before.low = array[ bucket ];
         before.high = array[ bucket + 1 ];
@@ -1150,10 +1227,17 @@ static long lookup_freed_data(
 
         view_s view = insure_in_range( base, before.low );
         array = view.extent->array;
-        after.low = (volatile long) array[ before.low ];
+        after.low = array[ before.low ];
         after.high = before.high + 1;
 
-    } while ( !DWCAS( (DWORD*) &array[ bucket ], &before, after ) );
+        if ( DWCAS( (DWORD*) &array[ bucket ], &before, after ) ) {
+
+            break;
+
+        }
+
+        SPIN_PAUSE();
+    }
 
     array[ before.low ] =  1 << ( ( ( bucket - MEM_BKT_START ) >> 1 ) + 2 );
     return before.low;
@@ -1232,25 +1316,43 @@ extern void release_prev_extents(
 
 )   {
 
+    /*
+     * Only one thread per handle may release at a time, and base->prev must be
+     * read after that is established. Otherwise a second thread can hold a
+     * stale head that the first thread frees, and then read head->next from
+     * freed memory once the first thread has left and accessors drops to 1.
+     */
+    long idle = 0;
+    if ( !CAS( &base->releasing, &idle, 1 ) ) {
+
+        return;
+
+    }
+
     extent_s *head = base->prev;
 
     while ( head != base->current ) {
 
         if ( base->accessors > 1 ) {
 
-            return;
+            break;
+
         }
 
         extent_s *next = head->next;
         if ( !CAS( (long*) &base->prev, (long*) &head, (long) next ) ) {
 
-            return;
+            break;
+
         }
 
         munmap( head->array, head->size );
         free( head );
         head = next;
     }
+
+    long busy = 1;
+    CAS( &base->releasing, &busy, 0 );
 }
 
 

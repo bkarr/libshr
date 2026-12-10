@@ -221,10 +221,11 @@ static inline long calc_data_slots(
 
 static long copy_value(
 
-    shr_q_s *q,         // pointer to queue struct
-    void *value,        // pointer to value data
-    long length,        // length of data
-    sh_type_e type      // data type
+    shr_q_s *q,                     // pointer to queue struct
+    void *value,                    // pointer to value data
+    long length,                    // length of data
+    sh_type_e type,                 // data type
+    struct timespec *curr_time      // timestamp for the data
 
 )   {
 
@@ -233,8 +234,6 @@ static long copy_value(
         return 0;
     }
 
-    struct timespec curr_time;
-    clock_gettime( CLOCK_REALTIME, &curr_time );
     long space = calc_data_slots( length );
     update_buffer_size( q->current->array, space, sizeof(sh_vec_s) );
     view_s view = alloc_data_slots( (shr_base_s*)q, space );
@@ -243,13 +242,16 @@ static long copy_value(
     if ( current >= HDR_END ) {
 
         long *array = view.extent->array;
-        array[ current + TM_SEC ] = curr_time.tv_sec;
-        array[ current + TM_NSEC ] = curr_time.tv_nsec;
+        array[ current + TM_SEC ] = curr_time->tv_sec;
+        array[ current + TM_NSEC ] = curr_time->tv_nsec;
         array[ current + UID ] = AFA( &array[ ID_CNTR ], 1);
         array[ current + TYPE ] = type;
         array[ current + VEC_CNT ] = 1;
         array[ current + DATA_LENGTH ] = length;
         memcpy( &array[ current + DATA_HDR ], value, length );
+
+        /* Ensure all writes are visible before returning slot for publication */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
     }
 
     return current;
@@ -285,10 +287,11 @@ static long calc_vector_slots(
 
 static long copy_vector(
 
-    shr_q_s *q,         // pointer to queue struct -- not NULL
-    sh_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt,           // count of vector array -- must be >= 2
-    sh_type_e type      // type represented by vector
+    shr_q_s *q,                     // pointer to queue struct -- not NULL
+    sh_vec_s *vector,               // pointer to vector of items -- not NULL
+    int vcnt,                       // count of vector array -- must be >= 2
+    sh_type_e type,                 // type represented by vector
+    struct timespec *curr_time      // timestamp for the data
 
 )   {
 
@@ -297,8 +300,6 @@ static long copy_vector(
         return -1;
     }
 
-    struct timespec curr_time;
-    clock_gettime( CLOCK_REALTIME, &curr_time );
     long space = calc_vector_slots( vector, vcnt );
     update_buffer_size( q->current->array, space, vcnt * sizeof(sh_vec_s) );
     view_s view = alloc_data_slots( (shr_base_s*)q, space );
@@ -307,8 +308,8 @@ static long copy_vector(
     if ( current >= HDR_END ) {
 
         long *array = view.extent->array;
-        array[ current + TM_SEC ] = curr_time.tv_sec;
-        array[ current + TM_NSEC ] = curr_time.tv_nsec;
+        array[ current + TM_SEC ] = curr_time->tv_sec;
+        array[ current + TM_NSEC ] = curr_time->tv_nsec;
         array[ current + UID ] = AFA( &array[ ID_CNTR ], 1);
         array[ current + TYPE ] = type;
         array[ current + VEC_CNT ] = vcnt;
@@ -335,6 +336,9 @@ static long copy_vector(
                 slot++;
             }
         }
+
+        /* Ensure all writes are visible before returning slot for publication */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
     }
 
     return current;
@@ -343,24 +347,26 @@ static long copy_vector(
 
 static void signal_arrival(
 
-    shr_q_s *q
+    shr_q_s *q,
+    long prev_count     // COUNT before this add; 0 => added to empty queue
 
 )   {
 
-    if ( q->current->array[ LISTEN_SIGNAL ] == 0 ||
-         q->current->array[ LISTEN_PID ] == 0 ) {
+    long *array = q->current->array;
+
+    if ( array[ LISTEN_SIGNAL ] == 0 || array[ LISTEN_PID ] == 0 ) {
 
         return;
     }
 
     int sval = -1;
-    (void)sem_getvalue( (sem_t*)&q->current->array[ DEQ_SEM ], &sval );
+    (void)sem_getvalue( (sem_t*)&array[ DEQ_SEM ], &sval );
     union sigval sv = { .sival_int = sval };
 
-    if ( sval == 0 ) {
+    if ( prev_count == 0 ) {
 
-        (void)sigqueue(q->current->array[ LISTEN_PID ],
-                       q->current->array[ LISTEN_SIGNAL ], sv);
+        (void)sigqueue( array[ LISTEN_PID ], array[ LISTEN_SIGNAL ], sv );
+
     }
 
 }
@@ -372,15 +378,15 @@ static void signal_event(
 
 )   {
 
-    if ( q->current->array[ NOTIFY_PID ] == 0 ||
-         q->current->array[ NOTIFY_SIGNAL ] == 0 ) {
+    long *array = q->current->array;
+
+    if ( array[ NOTIFY_PID ] == 0 || array[ NOTIFY_SIGNAL ] == 0 ) {
 
         return;
     }
 
     union sigval sv = { 0 };
-    (void)sigqueue( q->current->array[ NOTIFY_PID ],
-                    q->current->array[ NOTIFY_SIGNAL ], sv );
+    (void)sigqueue( array[ NOTIFY_PID ], array[ NOTIFY_SIGNAL ], sv );
 }
 
 
@@ -390,15 +396,15 @@ static void signal_call(
 
 )   {
 
-    if ( q->current->array[ CALL_PID ] == 0 ||
-        q->current->array[ CALL_SIGNAL ] == 0 ) {
+    long *array = q->current->array;
+
+    if ( array[ CALL_PID ] == 0 || array[ CALL_SIGNAL ] == 0 ) {
 
         return;
     }
 
     union sigval sv = { 0 };
-    (void)sigqueue( q->current->array[ CALL_PID ],
-                    q->current->array[ CALL_SIGNAL ], sv );
+    (void)sigqueue( array[ CALL_PID ], array[ CALL_SIGNAL ], sv );
 }
 
 
@@ -563,7 +569,7 @@ static void update_empty_timestamp(
 
     struct timespec curr_time;
     clock_gettime( CLOCK_REALTIME, &curr_time );
-    struct timespec last = *(struct timespec * volatile) &array[ EMPTY_SEC ];
+    struct timespec last = *(struct timespec *) &array[ EMPTY_SEC ];
     DWORD next = { .low = curr_time.tv_sec, .high = curr_time.tv_nsec };
 
     while ( timespeccmp(&curr_time, &last, > ) ) {
@@ -573,7 +579,7 @@ static void update_empty_timestamp(
             break;
         }
 
-        last = *(struct timespec * volatile) &array[ EMPTY_SEC ];
+        last = *(struct timespec *) &array[ EMPTY_SEC ];
     }
 }
 
@@ -586,7 +592,7 @@ static void lifo_add(
 )   {
 
     view_s view = insure_in_range( (shr_base_s*) q, slot );
-    atomictype * volatile array = (atomictype*) view.extent->array;
+    atomictype *array = (atomictype*) view.extent->array;
 
     DWORD stack_before;
     DWORD stack_after;
@@ -595,7 +601,7 @@ static void lifo_add(
 
         array[ slot ] = array[ STACK_HEAD ];
         array[ slot + 1 ] = array[ STACK_HD_CNT ];
-        stack_before = *( (DWORD * volatile) &array[ slot ] );
+        stack_before = *( (DWORD *) &array[ slot ] );
         stack_after.low = slot;
         stack_after.high = stack_before.high + 1;
 
@@ -647,7 +653,6 @@ static void post_process_enq(
     // update last add timestamp
     struct timespec prev_time = *(struct timespec*) &array[ TS_SEC ];
     (void) DWCAS( (DWORD*) &array[ TS_SEC ], (DWORD*) &prev_time, curr_time );
-    signal_arrival( q );
 }
 
 
@@ -666,13 +671,13 @@ static inline void fifo_add(
 static sh_status_e enq_data(
 
     shr_q_s *q,         // pointer to queue, not NULL
-    long data_slot      // data to be added to queue
+    long data_slot,     // data to be added to queue
+    DWORD curr_time,    // timestamp of the data
+    long *prev_count    // out: COUNT before this add
 
 )   {
 
     long *array = q->current->array;
-    DWORD curr_time = { .low = array[ data_slot + TM_SEC ],
-                        .high = array[ data_slot + TM_NSEC ] };
 
     // allocate queue node
     view_s view = alloc_idx_slots( (shr_base_s*) q );
@@ -699,6 +704,7 @@ static sh_status_e enq_data(
     }
 
     long count = AFA( &array[ COUNT ], 1 );
+    *prev_count = count;
 
     post_process_enq( q, count, curr_time );
 
@@ -713,7 +719,8 @@ static sh_status_e enq(
     shr_q_s *q,         // pointer to queue, not NULL
     void *value,        // pointer to item, not NULL
     size_t length,      // length of item
-    sh_type_e type      // data type 
+    sh_type_e type,     // data type
+    long *prev_count    // out: COUNT before this add
 
 )   {
 
@@ -722,8 +729,11 @@ static sh_status_e enq(
         return SH_ERR_ARG;
     }
 
+    struct timespec curr_time;
+    clock_gettime( CLOCK_REALTIME, &curr_time );
+
     // allocate space and copy value
-    long data_slot = copy_value( q, value, length, type );
+    long data_slot = copy_value( q, value, length, type, &curr_time );
 
     if ( data_slot == 0 ) {
 
@@ -735,7 +745,8 @@ static sh_status_e enq(
         return SH_ERR_STATE;
     }
 
-    return enq_data( q, data_slot );
+    DWORD timestamp = { .low = curr_time.tv_sec, .high = curr_time.tv_nsec };
+    return enq_data( q, data_slot, timestamp, prev_count );
 }
 
 
@@ -744,7 +755,8 @@ static sh_status_e enqv(
     shr_q_s *q,         // pointer to queue struct -- not NULL
     sh_vec_s *vector,   // pointer to vector of items -- not NULL
     int vcnt,           // count of vector array -- must be >= 2
-    sh_type_e type      // data type represented by vector 
+    sh_type_e type,     // data type represented by vector
+    long *prev_count    // out: COUNT before this add
 
 )   {
 
@@ -753,9 +765,12 @@ static sh_status_e enqv(
         return SH_ERR_ARG;
     }
 
+    struct timespec curr_time;
+    clock_gettime( CLOCK_REALTIME, &curr_time );
+
     long data_slot;
     // allocate space and copy vector
-    data_slot = copy_vector( q, vector, vcnt, type );
+    data_slot = copy_vector( q, vector, vcnt, type, &curr_time );
 
     if ( data_slot < 0 ) {
 
@@ -772,7 +787,8 @@ static sh_status_e enqv(
         return SH_ERR_STATE;
     }
 
-    return enq_data( q, data_slot );
+    DWORD timestamp = { .low = curr_time.tv_sec, .high = curr_time.tv_nsec };
+    return enq_data( q, data_slot, timestamp, prev_count );
 }
 
 
@@ -796,6 +812,13 @@ static long next_item(
     if ( next == 0 ) {
 
         return 0;
+    }
+
+    if ( next == slot ) {
+
+        // node points to itself: it is the last node, there is no next item
+        return 0;
+
     }
 
     view = insure_in_range( (shr_base_s*) q, next + VALUE_OFFSET );
@@ -897,8 +920,8 @@ static void clear_empty_timestamp(
 
 )   {
 
-    volatile struct timespec last =
-        *(struct timespec * volatile) &array[ EMPTY_SEC ];
+    struct timespec last =
+        *(struct timespec *) &array[ EMPTY_SEC ];
 
     DWORD next = { .high = 0, .low = 0 };
 
@@ -1027,7 +1050,7 @@ static long remove_top(
 )   {
 
     view_s view = { .status = SH_OK, .extent = q->current, .slot = 0 };
-    volatile long * volatile array = view.extent->array;
+    long *array = view.extent->array;
     DWORD before;
     DWORD after;
 
@@ -1061,6 +1084,12 @@ static long lifo_remove(
     long *array = q->current->array;
     long gen = array[ STACK_HD_CNT ];
     long top = array[ STACK_HEAD ];
+
+    if ( top == 0 ) {
+
+        return 0;   // stack emptied by another remove, try again
+
+    }
 
     view_s view = insure_in_range( (shr_base_s*) q, top );
     array = view.extent->array;
@@ -1199,6 +1228,43 @@ static void post_process_deq(
 }
 
 
+/*
+    confirmed_empty -- recheck an apparently empty queue with ordered reads
+
+    The fast check in deq() reads HEAD and TAIL with two independent plain
+    loads. On a weakly ordered CPU (ARM) the TAIL load may return an older
+    value than the HEAD load, so a caller holding a DEQ_SEM token can see
+    HEAD == TAIL while an item is queued. Reading the stack head, then HEAD,
+    then TAIL with ORDER_READS() between them makes each read at least as new
+    as the one before, so equality here means the queue really was empty.
+
+    A genuinely empty queue with a token held is legitimate (shr_q_prod), so
+    the caller must still be able to return SH_ERR_EMPTY rather than retry
+    forever.
+
+    returns true if queue is empty, otherwise, false
+*/
+static bool confirmed_empty(
+
+    long *array     // active q array
+
+)   {
+
+    atomictype *mem = (atomictype*) array;
+
+    if ( mem[ STACK_HEAD ] != 0 ) {
+
+        return false;
+
+    }
+
+    ORDER_READS();
+    long head = mem[ HEAD ];
+    ORDER_READS();
+    return head == mem[ TAIL ];
+}
+
+
 static sq_item_s deq(
 
     shr_q_s *q,         // pointer to queue
@@ -1218,6 +1284,12 @@ static sq_item_s deq(
 
             long head = array[ HEAD ];
             if (head == array[ TAIL ] ) {
+
+                if ( !confirmed_empty( array ) ) {
+
+                    continue;   // stale read, try again
+
+                }
 
                 release_prev_extents( (shr_base_s*) q );
                 return item;    // queue empty
@@ -1332,12 +1404,14 @@ static bool is_valid_queue(
 
 )   {
 
-    if ( memcmp( &q->current->array[ OBJ ], SHRQ, sizeof(SHRQ) - 1 ) != 0 ) {
+    long *array = q->current->array;
+
+    if ( memcmp( &array[ OBJ ], SHRQ, sizeof(SHRQ) - 1 ) != 0 ) {
 
         return false;
     }
 
-    if ( q->current->array[ VERSION ] != QVERSION ) {
+    if ( array[ VERSION ] != QVERSION ) {
 
         return false;
     }
@@ -1380,11 +1454,13 @@ static sh_status_e deq_gate_try(
 
 )   {
 
-    while ( sem_trywait( (sem_t*) &q->current->array[ DEQ_SEM ] ) < 0 ) {
+    long *array = q->current->array;
+
+    while ( sem_trywait( (sem_t*) &array[ DEQ_SEM ] ) < 0 ) {
 
         if ( errno == EAGAIN ) {
 
-            if ( is_call_monitored( q->current->array ) ) {
+            if ( is_call_monitored( array ) ) {
 
                 signal_call( q );
             }
@@ -1408,23 +1484,24 @@ static sh_status_e deq_gate_blk(
 
 )   {
 
-    (void) AFA( &q->current->array[CALL_BLOCKS], 1 );
+    long *array = q->current->array;
 
-    if ( is_call_monitored( q->current->array ) ) {
+    (void) AFA( &array[ CALL_BLOCKS ], 1 );
 
+    if ( is_call_monitored( array ) ) {
         signal_call( q );
     }
 
-    while ( sem_wait( (sem_t*) &q->current->array[ DEQ_SEM ] ) < 0 ) {
+    while ( sem_wait( (sem_t*) &array[ DEQ_SEM ] ) < 0 ) {
 
         if ( errno == EINVAL ) {
 
-            (void) AFA( &q->current->array[ CALL_UNBLOCKS ], 1 );
+            (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
             return SH_ERR_STATE;
         }
     }
 
-    (void) AFA( &q->current->array[CALL_UNBLOCKS], 1 );
+    (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
     return SH_OK;
 }
 
@@ -1436,9 +1513,11 @@ static sh_status_e deq_gate_tm(
 
 )   {
 
-    (void) AFA( &q->current->array[ CALL_BLOCKS ], 1 );
+    long *array = q->current->array;
 
-    if ( is_call_monitored( q->current->array ) ) {
+    (void) AFA( &array[ CALL_BLOCKS ], 1 );
+
+    if ( is_call_monitored( array ) ) {
 
         signal_call( q );
     }
@@ -1447,22 +1526,22 @@ static sh_status_e deq_gate_tm(
     clock_gettime( CLOCK_REALTIME, &ts );
     timespecadd( &ts, timeout, &ts );
 
-    while ( sem_timedwait( (sem_t*) &q->current->array[ DEQ_SEM ], &ts ) < 0 ) {
+    while ( sem_timedwait( (sem_t*) &array[ DEQ_SEM ], &ts ) < 0 ) {
 
         if ( errno == ETIMEDOUT ) {
 
-            (void) AFA( &q->current->array[ CALL_UNBLOCKS ], 1 );
+            (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
             return SH_ERR_EMPTY;
         }
 
         if ( errno == EINVAL ) {
 
-            (void) AFA( &q->current->array[ CALL_UNBLOCKS ], 1 );
+            (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
             return SH_ERR_STATE;
         }
     }
 
-    (void) AFA( &q->current->array[ CALL_UNBLOCKS ], 1 );
+    (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
     return SH_OK;
 }
 
@@ -1473,7 +1552,9 @@ static sh_status_e enq_gate_try(
 
 )   {
 
-    while ( sem_trywait( (sem_t*) &q->current->array[ ENQ_SEM ] ) < 0 ) {
+    long *array = q->current->array;
+
+    while ( sem_trywait( (sem_t*) &array[ ENQ_SEM ] ) < 0 ) {
 
         if ( errno == EAGAIN ) {
 
@@ -1496,7 +1577,9 @@ static sh_status_e enq_gate_blk(
 
 )   {
 
-    while ( sem_wait( (sem_t*) &q->current->array[ ENQ_SEM ] ) < 0 ) {
+    long *array = q->current->array;
+
+    while ( sem_wait( (sem_t*) &array[ ENQ_SEM ] ) < 0 ) {
 
         if ( errno == EINVAL ) {
 
@@ -1543,7 +1626,9 @@ static sh_status_e deq_release_gate(
 
 )   {
 
-    while ( sem_post( (sem_t*) &q->current->array[ DEQ_SEM ]) < 0 ) {
+    long *array = q->current->array;
+
+    while ( sem_post( (sem_t*) &array[ DEQ_SEM ] ) < 0 ) {
 
         if ( errno == EINVAL ) {
 
@@ -1561,7 +1646,9 @@ static sh_status_e enq_release_gate(
 
 )   {
 
-    while ( sem_post( (sem_t*) &q->current->array[ ENQ_SEM ] ) < 0 ) {
+    long *array = q->current->array;
+
+    while ( sem_post( (sem_t*) &array[ ENQ_SEM ] ) < 0 ) {
 
         if ( errno == EINVAL ) {
 
@@ -1836,18 +1923,18 @@ extern sh_status_e shr_q_monitor(
 
     guard_q_memory( q );
 
+    long *array = q->current->array;
     long pid = getpid();
-    long prev = q->current->array[ NOTIFY_PID ];
+    long prev = array[ NOTIFY_PID ];
 
     if ( signal == 0 ) {
 
         pid = 0;
     }
 
+    if ( CAS( &array[ NOTIFY_PID ], &prev, pid ) ) {
 
-    if ( CAS( &q->current->array[ NOTIFY_PID ], &prev, pid ) ) {
-
-        q->current->array[ NOTIFY_SIGNAL ] = signal;
+        array[ NOTIFY_SIGNAL ] = signal;
         unguard_q_memory( q );
         return SH_OK;
     }
@@ -1887,17 +1974,18 @@ extern sh_status_e shr_q_listen(
 
     guard_q_memory( q );
 
+    long *array = q->current->array;
     long pid = getpid();
-    long prev = q->current->array[ LISTEN_PID ];
+    long prev = array[ LISTEN_PID ];
 
     if ( signal == 0 ) {
 
         pid = 0;
     }
 
-    if ( CAS( &q->current->array[ LISTEN_PID ], &prev, pid ) ) {
+    if ( CAS( &array[ LISTEN_PID ], &prev, pid ) ) {
 
-        q->current->array[ LISTEN_SIGNAL ] = signal;
+        array[ LISTEN_SIGNAL ] = signal;
         unguard_q_memory( q );
         return SH_OK;
     }
@@ -1937,18 +2025,18 @@ extern sh_status_e shr_q_call(
 
     guard_q_memory( q );
 
+    long *array = q->current->array;
     long pid = getpid();
-    long prev = q->current->array[ CALL_PID ];
+    long prev = array[ CALL_PID ];
 
     if ( signal == 0 ) {
 
         pid = 0;
     }
 
+    if ( CAS( &array[ CALL_PID ], &prev, pid ) ) {
 
-    if ( CAS( &q->current->array[ CALL_PID ], &prev, pid ) ) {
-
-        q->current->array[ CALL_SIGNAL ] = signal;
+        array[ CALL_SIGNAL ] = signal;
         unguard_q_memory( q );
         return SH_OK;
     }
@@ -1998,7 +2086,8 @@ extern sh_status_e shr_q_add(
         return status;
     }
 
-    status = enq( q, value, length, SH_OBJ_T );
+    long prev_count = 0;
+    status = enq( q, value, length, SH_OBJ_T, &prev_count );
 
     if ( status ) {
 
@@ -2013,6 +2102,8 @@ extern sh_status_e shr_q_add(
         unguard_q_memory( q );
         return status;
     }
+
+    signal_arrival( q, prev_count );
 
 
     check_for_level_event( q );
@@ -2062,7 +2153,8 @@ extern sh_status_e shr_q_add_wait(
         return status;
     }
 
-    status = enq( q, value, length, SH_OBJ_T );
+    long prev_count = 0;
+    status = enq( q, value, length, SH_OBJ_T, &prev_count );
 
     if ( status != SH_OK ) {
 
@@ -2077,6 +2169,8 @@ extern sh_status_e shr_q_add_wait(
         unguard_q_memory( q );
         return status;
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2128,7 +2222,8 @@ extern sh_status_e shr_q_add_timedwait(
         return status;
     }
 
-    status = enq( q, value, length, SH_OBJ_T );
+    long prev_count = 0;
+    status = enq( q, value, length, SH_OBJ_T, &prev_count );
     if ( status ) {
 
         enq_release_gate( q );
@@ -2142,6 +2237,8 @@ extern sh_status_e shr_q_add_timedwait(
         unguard_q_memory( q );
         return status;
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2191,13 +2288,15 @@ extern sh_status_e shr_q_addv(
         return status;
     }
 
+    long prev_count = 0;
     if ( vcnt == 1 ) {
 
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type );
+        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
 
     } else {
 
-        status = enqv( q, vector, vcnt, repr );
+        status = enqv( q, vector, vcnt, repr, &prev_count );
+
     }
 
     if ( status ) {
@@ -2213,6 +2312,8 @@ extern sh_status_e shr_q_addv(
         unguard_q_memory( q );
         return status;
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2261,13 +2362,15 @@ extern sh_status_e shr_q_addv_wait(
         return status;
     }
 
+    long prev_count = 0;
     if ( vcnt == 1 ) {
 
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type );
+        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
 
     } else {
 
-        status = enqv( q, vector, vcnt, repr) ;
+        status = enqv( q, vector, vcnt, repr, &prev_count );
+
     }
 
     if ( status ) {
@@ -2283,6 +2386,8 @@ extern sh_status_e shr_q_addv_wait(
         unguard_q_memory( q );
         return status;
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2336,13 +2441,15 @@ extern sh_status_e shr_q_addv_timedwait(
         return status;
     }
 
+    long prev_count = 0;
     if ( vcnt == 1 ) {
 
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type );
+        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
 
     } else {
 
-        status = enqv( q, vector, vcnt, repr );
+        status = enqv( q, vector, vcnt, repr, &prev_count );
+
     }
 
     if ( status != SH_OK ) {
@@ -2358,6 +2465,8 @@ extern sh_status_e shr_q_addv_timedwait(
         unguard_q_memory( q );
         return status;
     }
+
+    signal_arrival( q, prev_count );
 
     check_for_level_event( q );
 
@@ -2695,7 +2804,7 @@ extern sq_event_e shr_q_event_timedwait(
     clock_gettime( CLOCK_REALTIME, &ts );
     timespecadd( &ts, timeout, &ts );
 
-    while ( sem_timedwait( (sem_t*) &q->current->array[ EVNT_SEM ], &ts ) < 0 ) {
+    while ( sem_timedwait( (sem_t*) &array[ EVNT_SEM ], &ts ) < 0 ) {
 
         if ( errno == ETIMEDOUT || errno == EINVAL ) {
 
@@ -2919,8 +3028,8 @@ extern sh_status_e shr_q_timelimit(
 
     do {
 
-        prev.tv_sec = (volatile time_t) array[ LIMIT_SEC ];
-        prev.tv_nsec = (volatile long) array[ LIMIT_NSEC ];
+        prev.tv_sec = array[ LIMIT_SEC ];
+        prev.tv_nsec = array[ LIMIT_NSEC ];
 
     } while ( !DWCAS( (DWORD*) &array[ LIMIT_SEC ], (DWORD*) &prev, next ) );
 
@@ -3061,13 +3170,15 @@ extern sh_status_e shr_q_last_empty(
 
     guard_q_memory( q );
 
-    if ( q->current->array[ COUNT ] == 0 ) {
+    long *array = q->current->array;
+
+    if ( array[ COUNT ] == 0 ) {
 
         unguard_q_memory( q );
         return SH_ERR_EMPTY;
     }
 
-    *timestamp = *(struct timespec *) &q->current->array[ EMPTY_SEC ];
+    *timestamp = *(struct timespec *) &array[ EMPTY_SEC ];
     unguard_q_memory( q );
     return SH_OK;
 }
@@ -3327,7 +3438,9 @@ extern sh_status_e shr_q_prod(
 
     guard_q_memory( q );
 
-    while ( sem_post( (sem_t*) &q->current->array[ DEQ_SEM ] ) < 0 ) {
+    long *array = q->current->array;
+
+    while ( sem_post( (sem_t*) &array[ DEQ_SEM ] ) < 0 ) {
 
         if ( errno == EINVAL ) {
 
@@ -3358,8 +3471,9 @@ extern long shr_q_call_count(
 
     guard_q_memory( q );
 
-    long unblocks = q->current->array[ CALL_UNBLOCKS ];
-    long result = q->current->array[ CALL_BLOCKS]  - unblocks;
+    long *array = q->current->array;
+    long unblocks = array[ CALL_UNBLOCKS ];
+    long result = array[ CALL_BLOCKS ] - unblocks;
 
     unguard_q_memory( q );
     return result;
@@ -3400,8 +3514,8 @@ extern sh_status_e shr_q_target_delay(
 
     do {
 
-        prev.tv_sec = (volatile time_t) array[ TARGET_SEC ];
-        prev.tv_nsec = (volatile long) array[ TARGET_NSEC ];
+        prev.tv_sec = array[ TARGET_SEC ];
+        prev.tv_nsec = array[ TARGET_NSEC ];
 
     } while ( !DWCAS( (DWORD*) &array[ TARGET_SEC ], (DWORD*) &prev, next ) );
 

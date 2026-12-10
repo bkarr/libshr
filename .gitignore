@@ -62,3 +62,4 @@ dsplitter
 *.tar
 *.zip
 .vscode/*
+spec/_apalache-out/
