@@ -134,6 +134,76 @@ defects.
 | `extentListOk`     | `prev` reaches `current` through mapped, growing extents        |
 | `accessorsExact`   | `accessors` equals the threads inside a guarded call            |
 
+### Geometric growth
+
+`expand` used to grow the file by only the pages a request needed, so an
+object growing to tens of megabytes was extended and remapped thousands of
+times.  It now grows by at least a fraction of the current size.  The model
+was extended first, with constants for the policy:
+
+| constant      | meaning                                                              |
+|---------------|----------------------------------------------------------------------|
+| `GROW_DIV`    | grow by the larger of the pages needed and size / `GROW_DIV`; 0 = off |
+| `MAXSIZE`     | `array[ MAX_SIZE ]`, the size limit of the object; 0 = none          |
+| `CLAMP`       | a step that would pass `MAXSIZE` is cut back to it                   |
+| `FALLBACK`    | if `posix_fallocate` fails, retry with just the pages needed         |
+| `ALLOC_FIRST` | grow the file before the size is put in `EXPAND_SIZE`                |
+| `NEEDS`       | pages needed per expansion, per writer                               |
+
+Two more invariants, checked together with the others as `growthSafety`:
+
+| invariant      | meaning                                                             |
+|----------------|---------------------------------------------------------------------|
+| `noEarlyNomem` | `SH_ERR_NOMEM` only when the pages needed no longer fit             |
+| `expandBacked` | `EXPAND_SIZE` is not left ahead of the file once no call is between setting it and growing the file |
+
+```bash
+quint verify extent.qnt --main geo_limit --backend tlc --invariant growthSafety
+quint verify extent.qnt --main geo_no_clamp --backend tlc --invariant noEarlyNomem
+```
+
+The `geo_*` modules have all four parts switched on, which is what
+`src/shared_int.c` now does (with size / 8 where the model uses size / 2, so
+that a step exceeds one page at model sizes).  All pass `growthSafety`:
+
+| module              | setup                                                        | states |
+|---------------------|--------------------------------------------------------------|--------|
+| `geo_2proc`         | 2 writers, one handle each, no limit reached                 | 93k    |
+| `geo_2thread`       | 2 writers sharing a handle                                   | 499k   |
+| `geo_writer_reader` | 1 writer; 2 readers sharing a handle                         | 390k   |
+| `geo_limit`         | size limit that a geometric step would pass                  | 202k   |
+| `geo_limit_reader`  | the same, with a reader sharing a handle with a writer       | 16.5M  |
+| `geo_file`          | `posix_fallocate` refuses the geometric step, not the pages needed | 217k |
+| `geo_file_thread`   | the same with 2 writers sharing a handle                     | 1.9M   |
+| `geo_needs`         | writers needing 1 and 2 pages, file limit reached            | 109k   |
+
+`geo_limit` and `geo_file` also pass `expandWithinFile` (`EXPAND_SIZE` never
+exceeds the file length at all), and fail the witness `neverAtLimit`, so the
+limit is reached.
+
+Variants with a part left out:
+
+| module                   | left out                         | result                                   |
+|--------------------------|----------------------------------|------------------------------------------|
+| `geo_no_clamp`           | `CLAMP`                          | fails `noEarlyNomem`                     |
+| `geo_no_fallback`        | `FALLBACK`                       | fails `noEarlyNomem`                     |
+| `geo_old_order`          | `ALLOC_FIRST`, `FALLBACK`        | fails `noEarlyNomem` and `expandBacked`  |
+| `geo_old_order_fallback` | `ALLOC_FIRST`                    | fails `expandBacked`; passes `safety`    |
+| `geo_old_order_needs`    | `ALLOC_FIRST`, 1 and 2 pages     | fails `expandBacked`; passes `safety`    |
+
+With the old order of steps a failed `posix_fallocate` leaves `EXPAND_SIZE`
+naming a size the file never reached.  With the retry that is not unsafe, but
+every later call tries the failed size again first.
+
+`now_needs` and `now_limit` are `expand` as it was.  `now_limit` passes.
+`now_needs` fails `noEarlyNomem`: after a request for 2 pages could not grow
+the file, a request for 1 page that would have fitted was refused too, because
+`EXPAND_SIZE` was left at the size that failed.  Growing the file first
+removes that as well.
+
+Not modelled: `posix_fallocate` failing at one moment and succeeding later
+(the model's file limit is fixed), and the cost of growth itself.
+
 ## Weak memory (ARM)
 
 `weak_mem.qnt` checks a reduced queue under an ARM-like weak memory model,

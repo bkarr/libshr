@@ -1,11 +1,6 @@
 # libshr
 
-<a href="https://scan.coverity.com/projects/4816">
-  <img alt="Coverity Scan Build Status"
-       src="https://scan.coverity.com/projects/4816/badge.svg"/>
-</a>
-
-Version: 0.18.2
+Version: 0.19.0
 
 Library of data structures that exist in POSIX shared memory to be used
 for interprocess communications.
@@ -58,6 +53,9 @@ the queue at once
 - Fixed removes that could report an empty queue, or miss an item, on
 processors with weaker memory ordering than x86
 - Fixed a crash in LIFO mode when the stack was emptied by another process
+- Shared memory now grows by at least an eighth of its size at a time instead
+of a few pages, which roughly doubled the harness rates below and removed a
+steep slowdown in objects that grow to tens of megabytes
 - Formal models of the queue, the memory allocator and memory growth, checked
 with a model checker (see `spec/README.md`)
 
@@ -111,38 +109,37 @@ Performance/stress test:
     ~/libshr $ cd shrq_harness
     ~/libshr/shrq_harness $ ./shrq_harness 2 1 100000
     input SUM[0..100000]=5000050000 output=5000050000
-    time:  0.0566
+    time:  0.0419
     ~/libshr/shrq_harness $ ./shrq_harness 2 1 1000000
     input SUM[0..1000000]=500000500000 output=500000500000
-    time:  0.6061
+    time:  0.4191
     ~/libshr/shrq_harness $ ./shrq_harness 8 1 530000
     input SUM[0..2120000]=2247201060000 output=2247201060000
-    time:  1.5353
+    time:  0.5659
     ~/libshr/shrq_harness $ ./shrq_harness 8 1 5300000
     input SUM[0..21200000]=224720010600000 output=224720010600000
-    time:  11.6198
+    time:  5.9774
 
 Currently on my laptop, an AMD Ryzen 7 8840U (4 cores, 8 threads) running Linux
 under WSL2, with 4 writers and 4 readers the harness writes to and reads from
-the queue at about 1.8 million items per second on the long run above (three
-runs took 11.4 to 13.0 seconds for 21.2 million items), and about 1.4 million
-per second on the short one.  A single writer and reader pass about 1.7 million
-items per second.
+the queue at about 3.6 million items per second (three runs of the long test
+above took 5.6 to 6.0 seconds for 21.2 million items).  A single writer and
+reader pass about 2.4 million items per second.
 
 Stress test of shared_map:
 
     ~/libshr $ cd shrmap_harness
     ~/libshr/shrmap_harness $ ./shrmap_harness 8 2000 200000
-    keys present=1440 count=1440 inserts-removes=1440 errors=0
-    map size=929792 bytes
-    time:  0.4037
-    rate:  3963152 calls per second
+    keys present=1421 count=1421 inserts-removes=1421 errors=0
+    map size=1032192 bytes
+    time:  0.2683
+    rate:  5962725 calls per second
     PASSED
     ~/libshr/shrmap_harness $ ./shrmap_harness 8 20000 200000 4194304
-    keys present=9691 count=9691 evicted=243710 out of memory=0 errors=0
+    keys present=9800 count=9800 evicted=243926 out of memory=19724 errors=0
     map size=4194304 bytes
-    time:  0.8760
-    rate:  1826482 calls per second
+    time:  0.4684
+    rate:  3415452 calls per second
     PASSED
 
 The arguments are the number of threads, the number of distinct keys they share,
@@ -153,11 +150,14 @@ the keys still present are counted by reading each one, by the map's own count,
 and by the inserts less the removes the threads saw succeed; all three must
 agree.  With a memory limit the map evicts, so only the first two are compared.
 
-On the same laptop 8 threads make about 4 million calls per second on a map of
-a few thousand keys.  The rate falls sharply while a map is growing to tens of
-megabytes (about 130 thousand calls per second for one thread filling a 43
-megabyte map), because the shared memory file is extended a few pages at a
-time and remapped each time.
+On the same laptop 8 threads make about 6 million calls per second on a map of
+a few thousand keys, and 4 to 5 million while filling a map of 100,000 keys
+(about 48 megabytes).
+
+In the run with a memory limit, "out of memory" counts adds and puts that were
+refused because eviction did not free a block of the right size in time.  It
+varies from none to tens of thousands between runs of this workload, which
+mixes value sizes from 16 to 512 bytes.
 
 ## Install
     ~/libshr $ sudo make install

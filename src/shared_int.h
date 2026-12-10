@@ -44,6 +44,7 @@ enum shr_constants
 {
 
     PAGE_SHIFT = 12,        // number of shifts to equal a page
+    GROWTH_SHIFT = 3,       // expand grows the object by at least 1/8 of its size
     PAGE_SIZE = 4096,       // initial size of memory mapped file and expansion multiple
     MEM_SLOTS = 48,         // number of memory bucket allocation slots
 

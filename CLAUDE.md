@@ -82,7 +82,7 @@ cd shrmap_harness
 ./shrmap_harness 8 2000 200000            # unlimited map
 ./shrmap_harness 8 20000 200000 4194304   # 4 MB limit, exercises eviction
 ```
-Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict). It prints `PASSED` or `FAILED` and exits non-zero on failure. Runs with many keys are slow while the map grows, because `expand` in `shared_int.c` extends the file by only the pages needed and remaps each time.
+Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure.
 
 ## Architecture
 
@@ -104,7 +104,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 **shared memory management** (`src/shared_int.c`, `src/shared_int.h`)
 - Memory-mapped file management (`/dev/shm/` on Linux)
 - Lock-free memory allocation with bucket-based free lists
-- Dynamic expansion via `mremap()` for growing shared memory regions
+- Dynamic expansion without locks: `expand` grows the file with `posix_fallocate` (grow-only) and each handle maps a new extent. Growth is geometric, by at least 1/8 of the current size (`GROWTH_SHIFT`), cut back to the size limit if there is one, and falls back to just the pages needed if the larger size cannot be allocated. The file is grown before the size is put in `EXPAND_SIZE` (see `spec/extent.qnt`)
 - Extent-based memory tracking (linked list of mmapped regions)
 
 **shared utilities** (`src/shared.c`, `include/shared.h`)

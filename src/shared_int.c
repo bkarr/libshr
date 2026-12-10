@@ -591,6 +591,53 @@ static long calculate_realloc_size(
 
 
 /*
+    calculate_growth_size -- calculate page size to grow to, so that the
+    number of expansions grows with the logarithm of the size of the object
+    rather than with the size itself
+
+    returns the larger of the minimum size and the current size plus a
+    fraction of itself, page aligned
+*/
+static long calculate_growth_size(
+
+    extent_s *extent,   // pointer to current extent -- not NULL
+    long minimum        // size needed to satisfy the request
+
+)   {
+
+    long current_pages = extent->size >> PAGE_SHIFT;
+    long size = ( current_pages + ( current_pages >> GROWTH_SHIFT ) ) * PAGE_SIZE;
+    return ( size > minimum ) ? size : minimum;
+}
+
+
+/*
+    grow_file -- grow the backing file to at least size bytes
+
+    Uses posix_fallocate, which is GROW-ONLY: it never shrinks a file that is
+    already large enough. Plain ftruncate is absolute, so a thread working
+    from a stale smaller size could shrink the file below a SIZE another
+    thread already published, leaving an extent mapped past end-of-file ->
+    SIGBUS on access.
+
+    returns true if the file is now at least size bytes
+*/
+static bool grow_file(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long size           // size in bytes
+
+)   {
+
+    int frc;
+    while ( ( frc = posix_fallocate( base->fd, 0, size ) ) == EINTR ) {
+        ; /* interrupted -- retry */
+    }
+    return frc == 0;
+}
+
+
+/*
     expand -- expand the shared memory object without locking
 
     returns view_s where view.status:
@@ -624,14 +671,35 @@ extern view_s expand(
         return resize_extent( (shr_base_s*) base, extent );
     }
 
-    long size = calculate_realloc_size( extent, slots );
+    // the size that satisfies this request, and the size to grow to, which
+    // is larger once the object is big enough (modelled in spec/extent.qnt)
+    long minimum = calculate_realloc_size( extent, slots );
+    long size = calculate_growth_size( extent, minimum );
     long prev = array[ SIZE ] << SZ_SHIFT;
 
-    // enforce size limit if specified
+    // enforce size limit if specified: growth stops at the limit, and fails
+    // only when the request itself does not fit
     if ( array[ MAX_SIZE ] != 0 && size > array[ MAX_SIZE ] ) {
-    
-        view.status = SH_ERR_NOMEM;
-        return view;
+
+        if ( minimum > array[ MAX_SIZE ] ) {
+
+            view.status = SH_ERR_NOMEM;
+            return view;
+        }
+        size = array[ MAX_SIZE ];
+    }
+
+    // Grow the backing file BEFORE the size is put in EXPAND_SIZE, so that
+    // EXPAND_SIZE never names a size the file does not have. If the larger
+    // size cannot be had, settle for what the request needs.
+    if ( !grow_file( base, size ) ) {
+
+        if ( size == minimum || !grow_file( base, minimum ) ) {
+
+            view.status = SH_ERR_NOMEM;
+            return view;
+        }
+        size = minimum;
     }
 
     // attempt to update expansion size
@@ -640,28 +708,13 @@ extern view_s expand(
         (void) CAS( &array[ EXPAND_SIZE ], &prev, size );
     }
 
-    // Grow the backing file. Use posix_fallocate, which is GROW-ONLY: it never
-    // shrinks a file that is already large enough. Plain ftruncate is absolute,
-    // so a thread that evaluated a stale-smaller EXPAND_SIZE could shrink the
-    // file below a SIZE another thread already published, leaving an extent
-    // mapped past end-of-file -> SIGBUS on access. The queue never shrinks, so
-    // grow-only is correct. Capture the target so SIZE is published only up to
-    // what THIS call actually grew the file to.
+    // Whichever thread set EXPAND_SIZE grew the file to that size first, and
+    // the file never shrinks, so it is at least target bytes long.
     long target = array[ EXPAND_SIZE ];
-    int frc;
-    while ( ( frc = posix_fallocate( base->fd, 0, target ) ) == EINTR ) {
-        ; /* interrupted -- retry */
-    }
-    if ( frc != 0 ) {
 
-        view.status = SH_ERR_NOMEM;
-        return view;
-
-    }
-
-    // Publish SIZE only up to what we grew the file to. The file is now >=
-    // target and never shrinks, so SIZE stays <= the real file size for every
-    // concurrent expander -- no extent is ever mapped beyond end-of-file.
+    // Publish SIZE only up to target. The file is >= target and never
+    // shrinks, so SIZE stays <= the real file size for every concurrent
+    // expander -- no extent is ever mapped beyond end-of-file.
     long tslots = target >> SZ_SHIFT;
     long sprev = array[ SIZE ];
     while ( sprev < tslots ) {
