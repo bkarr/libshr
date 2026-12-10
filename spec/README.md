@@ -85,11 +85,61 @@ quint verify data_alloc.qnt --main alloc_aba   --backend tlc --invariant safety
 | `sizePreserved`    | a block stays in the bucket for the size it was carved with  |
 | `allReturned`      | at quiescence every block is back on a free stack            |
 
+## Extent growth
+
+`extent.qnt` models growth of the shared memory object: `expand`,
+`resize_extent`, `insure_in_range`, `insure_fit`, `alloc_new_data` and
+`release_prev_extents`.  It separates state shared through the file
+(`SIZE`, `EXPAND_SIZE`, `DATA_ALLOC`, the file length) from state private
+to a handle (`base->current`, `base->prev`, `base->accessors`, the extent
+list), and lets several threads share one handle.
+
+```bash
+quint verify extent.qnt --main ext_2proc   --backend tlc --invariant safety
+quint verify extent.qnt --main ext_2thread --backend tlc --invariant safety
+quint verify extent.qnt --main ext_2thread_before --backend tlc --invariant noUseAfterFree
+```
+
+Avoid starting two `quint verify` runs at the same moment: they can collide
+on a local port while starting up.
+
+| module               | threads                                          | notes                    |
+|----------------------|--------------------------------------------------|--------------------------|
+| `ext_2proc`          | 2 writers, one handle each                       |                          |
+| `ext_2thread`        | 2 writers sharing a handle                       |                          |
+| `ext_writer_reader`  | 1 writer; 2 readers sharing a handle             |                          |
+| `ext_nomem`          | file size limit reached                          |                          |
+| `ext_shared_handle`  | 1 writer; a writer and a reader sharing a handle | large; bounded run only  |
+
+The model found two defects, both needing threads that share a handle, and
+both since fixed in `src/shared_int.c`:
+
+- `release_prev_extents` could read `head->next` from an `extent_s` another
+  thread had just freed (`noUseAfterFree`)
+- `insure_in_range` could return an extent too short for the requested slot
+  (`noOutOfRange`)
+
+The constants `FIX_RELEASE` and `FIX_RANGE` switch each fix off again.  Each
+`*_before` module is a configuration with both off, and reproduces the
+defects.
+
+| invariant          | meaning                                                         |
+|--------------------|-----------------------------------------------------------------|
+| `noUseAfterFree`   | `release_prev_extents` never reads a freed `extent_s`           |
+| `noUnmappedAccess` | no access through an array pointer after its extent is unmapped |
+| `noOutOfRange`     | every slot access lies inside the extent it goes through        |
+| `noSigbus`         | no access to a mapped page beyond end of file                   |
+| `sizesConsistent`  | `DATA_ALLOC <= SIZE <= EXPAND_SIZE` and `SIZE <=` file length   |
+| `mappedWithinFile` | no extent is mapped longer than the file                        |
+| `extentListOk`     | `prev` reaches `current` through mapped, growing extents        |
+| `accessorsExact`   | `accessors` equals the threads inside a guarded call            |
+
 ## Not modelled
 
-- the queue and the data slot allocator are checked separately, not as one
-  combined state machine; in `shared_q.qnt` an item is just its id
-- extent growth (`expand`, `resize_extent`, `mremap`)
+- the three models are checked separately, not composed: in `shared_q.qnt`
+  an item is just its id, and `shared_q.qnt` and `data_alloc.qnt` assume a
+  fixed-size array
+- reuse of a freed `extent_s` address by `malloc` (extent ids are unique)
 - events, signals, timestamps, CoDel / expiry discard, vectors
 - weak memory ordering: steps are sequentially consistent
 - liveness (lock-freedom); only safety invariants are checked
