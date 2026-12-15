@@ -645,6 +645,7 @@ static void guard_map_memory(
 )   {
 
     ( void ) AFA( &map->accessors, 1 );   // protect extents
+    ORDER_READS();      // see guard_q_memory in shared_q.c
     ( void ) AFA( (atomictype*) &map->current->array[ ACCESSORS ], 1 );
 }
 

@@ -1278,6 +1278,18 @@ static long lookup_freed_data(
             return 0;
         }
 
+        /*
+         * The next block must be read at least as new as both words of the
+         * head. Its address depends on before.low, which orders it after the
+         * top, but nothing orders it after the counter. On ARM the top can
+         * come from an older head than the counter: if the block was popped
+         * and pushed back meanwhile, the next it had then is read, and the
+         * DWCAS, finding the top and counter it expects, puts that stale next
+         * at the head, a block in use (spec/shared_skiplist_wm_pool.qnt:
+         * wsl_pool_p_pool fails, wsl_pool_or passes).
+         */
+        ORDER_READS();
+
         view_s view = insure_in_range( base, before.low );
         array = view.extent->array;
         after.low = array[ before.low ];
@@ -1363,6 +1375,8 @@ static long pop_freed_class(
 
             return 0;
         }
+
+        ORDER_READS();      // see lookup_freed_data
 
         view_s view = insure_in_range( base, before.low );
         array = view.extent->array;
@@ -1536,6 +1550,15 @@ extern void release_prev_extents(
     extent_s *head = base->prev;
 
     while ( head != base->current ) {
+
+        /*
+         * Order the reads of accessors and head->next after the read of
+         * base->current. Without it, on ARM, head->next can still read NULL
+         * after base->current has moved on, and the CAS below sets
+         * base->prev to NULL; and accessors can be read before a guarding
+         * thread's increment (spec/extent_wm.qnt, ewm_2thread_small_*).
+         */
+        ORDER_READS();
 
         if ( base->accessors > 1 ) {
 

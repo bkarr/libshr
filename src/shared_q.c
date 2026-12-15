@@ -1091,6 +1091,17 @@ static long lifo_remove(
 
     }
 
+    /*
+     * gen and top are independent loads. On ARM top can come from an older
+     * write than gen: a node that left the stack and was reused and pushed
+     * again has the same slot number. Its value and next would then be
+     * read from its previous life, and the DWCAS below, which sees (top, gen)
+     * as current, would return an item already removed and lose the real
+     * one. ORDER_READS() makes the reads below at least as new as gen
+     * (spec/queue_reuse_wm.qnt, qrw_lifo_now).
+     */
+    ORDER_READS();
+
     view_s view = insure_in_range( (shr_base_s*) q, top );
     array = view.extent->array;
     long data_slot = array[ top + VALUE_OFFSET ];
@@ -1120,6 +1131,9 @@ static long fifo_remove(
     long *array = q->current->array;
     long gen = array[ HEAD_CNT ];
     long head = array[ HEAD ];
+    ORDER_READS();      // as in lifo_remove: next_item must not read a reused
+                        // head's previous life (qrw_fifo_now); the fence in
+                        // remove_front comes after the item has been read
 
     if ( head == array[ TAIL ] ) {
 
@@ -1667,6 +1681,15 @@ static inline void guard_q_memory(
 )   {
 
     (void) AFA( &q->accessors, 1 );
+
+    /*
+     * A full fence, not just the acquire of the AFA: release_prev_extents
+     * reads accessors after reading base->current, and this call reads
+     * base->current after raising accessors. On ARM, without it, each side
+     * can see the other's old value and the releaser unmaps the extent this
+     * call is about to use (spec/extent_wm.qnt, ewm_2thread_small_rel_only).
+     */
+    ORDER_READS();
 }
 
 
