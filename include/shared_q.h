@@ -219,6 +219,13 @@ extern sh_status_e shr_q_last_empty(
 );
 
 
+extern sh_status_e shr_q_head(
+    shr_q_s *q,                 // pointer to queue struct -- not NULL
+    struct timespec *added,     // set to the time the item was added -- not NULL
+    long *id                    // set to the unique id of the item, or NULL
+);
+
+
 extern sh_status_e shr_q_discard(
     shr_q_s *q,                 // pointer to queue struct -- not NULL
     bool flag                   // true will cause items to be discarded

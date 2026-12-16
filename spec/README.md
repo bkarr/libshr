@@ -421,6 +421,40 @@ Not modelled: COUNT and LEVEL (the choice of `lifo_add` is fixed per
 configuration), events, timestamps, extents, and the intermediate writes of
 the seeded past (leaving them out only removes values a load could return).
 
+### Reading the head item under weak memory
+
+`queue_head_wm.qnt` models `shr_q_head`: reading the added time and unique
+id of the first item while a dequeuer removes items and an enqueuer reuses
+their data slots.  A remove takes the item with a DWCAS on `HEAD` and
+`HEAD_CNT` and frees the data slot after it, so the peek reads `HEAD_CNT`,
+`HEAD`, the node after `HEAD`, its data slot and the slot's header, then
+`ORDER_READS()` and `HEAD_CNT` and `HEAD` again, and trusts the header only
+if both are unchanged.  A header read from a reused slot was written after
+the remove's DWCAS; the fence makes the re-read see that DWCAS.
+
+The model has one enqueuer, one dequeuer and one peeker, three items through
+two data slots (the third reuses the first's slot), and fresh nodes (node
+reuse on these reads is `queue_reuse_wm.qnt`'s).  Loads whose address comes
+from an earlier load are ordered after it, as on ARM.  `safety` is that
+every id returned was at some moment the first item's, that items are
+removed in order, and no faults.  The witnesses `neverReused` and
+`neverPeeked` are violated, so slots are reused and peeks return ids.
+
+```bash
+quint verify queue_head_wm.qnt --main qhw_reuse1 --backend tlc --invariant safety
+```
+
+| module                  | peeks | validate | fence | states | result |
+|-------------------------|-------|----------|-------|--------|--------|
+| `qhw_reuse1`            | 1     | yes      | yes   | 1.08M  | passes |
+| `qhw_reuse`             | 2     | yes      | yes   | 3.20M  | passes |
+| `qhw_reuse_no_validate` | 2     | no       | yes   |        | fails: an id that was never the first item's |
+| `qhw_reuse_no_fence`    | 2     | yes      | no    |        | fails: an id that was never the first item's |
+
+The adaptive LIFO stack's path in the C reads `STACK_HD_CNT` and
+`STACK_HEAD` the same way and is not modelled separately.  The time and id
+are one word here; the C reads three, all validated by the same re-read.
+
 ## Shared map (proposed protocol)
 
 `shared_map.qnt` is a design model, written before the code: it describes
@@ -1492,6 +1526,6 @@ sequentially consistent and cannot show it.
 - reuse of a freed `extent_s` address by `malloc` (extent ids are unique)
 - events, signals, timestamps, CoDel / expiry discard, vectors
 - weak memory ordering, except in `weak_mem.qnt`, `shared_map_wm.qnt`,
-  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
+  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
   `extent.qnt` and the others are sequentially consistent
 - liveness (lock-freedom), except in the skiplist models (`progress`); elsewhere only safety invariants are checked

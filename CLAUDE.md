@@ -73,7 +73,7 @@ cd shrq_harness
 # Example: 4 writers, 4 readers, 530000 iterations each
 ./shrq_harness 8 1 530000
 ```
-The harness validates correct ordering by summing integer values and reports throughput.
+The harness validates correct ordering by summing integer values and reports throughput. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
 
 ```bash
 cd shrmap_harness
@@ -96,6 +96,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Supports arbitrary-sized items, vector operations, type metadata
 - Event notification system (queue empty, queue full, time limits, depth levels)
 - Signal-based notifications for blocking operations (real-time signal support)
+- `shr_q_head`: the added time and unique id of the oldest item, without removing it (age is `CLOCK_REALTIME` now less that time). The same id in two reads means nothing was removed from the front between them; ids are not consecutive, so they are not a count. In adaptive LIFO mode it reports the front of the item queue, or the top of the stack if every item is stacked. It reads the item's data slot header and is valid only if `HEAD_CNT` and `HEAD` (or `STACK_HD_CNT` and `STACK_HEAD`) are unchanged after an `ORDER_READS()` (`spec/queue_head_wm.qnt`)
 - Implemented using lock-free linked list in shared memory with atomic operations
 
 **shared_map** (`src/shared_map.c`, `include/shared_map.h`)
@@ -188,6 +189,7 @@ The `sharedq` utility provides queue operations from the shell:
 ./sharedq call <qname>                # Notify when removes block on empty queue
 ./sharedq level <qname> <depth>       # Set event depth level
 ./sharedq limit <qname> <seconds>     # Set time limit for timelimit event
+./sharedq head <qname>                # Age and id of the oldest item, and the count
 ```
 
 ## Platform Dependencies
@@ -204,7 +206,7 @@ The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is corr
 
 ## Formal Models
 
-`spec/` holds Quint models, described in `spec/README.md` with their results: the queue (`shared_q.qnt`), the queue under ARM weak memory (`weak_mem.qnt`, and with node reuse through the free list and the LIFO stack `queue_reuse_wm.qnt`), the bucket allocator (`data_alloc.qnt`), extent growth (`extent.qnt`, and under ARM weak memory `extent_wm.qnt`), the map protocol including growth and eviction (`shared_map.qnt`), the map under ARM weak memory (`shared_map_wm.qnt`, its deferred release of retired indexes in `map_defer_wm.qnt`, and change notification with the token mark in `map_notify_wm.qnt`), the splitting allocator (`split_alloc.qnt`, and under ARM weak memory `split_alloc_wm.qnt`) and a proposed lock-free skiplist that has no C implementation yet (`shared_skiplist.qnt`, its configurations, rule-removed variants, eviction, range scans and node-pool free lists in `shared_skiplist_configs.qnt`, `shared_skiplist_configs2.qnt`, `shared_skiplist_variants.qnt`, `shared_skiplist_evict.qnt`, `shared_skiplist_scan.qnt` and `shared_skiplist_pool.qnt`, and under ARM weak memory `shared_skiplist_wm.qnt`, with its configurations in `shared_skiplist_wm_configs.qnt`, variants in `shared_skiplist_wm_variants.qnt` and `shared_skiplist_wm_put_variants.qnt`, and eviction and scans in `shared_skiplist_wm_evict.qnt`, `shared_skiplist_wm_evict_variants.qnt` and `shared_skiplist_wm_scan_variants.qnt`, crashes in `shared_skiplist_wm_crash.qnt` and node pools in `shared_skiplist_wm_pool.qnt`). Run with `quint run` (random simulation) or `quint verify --backend tlc` (exhaustive, with `--invariant safety`, or `--temporal progress` for lock-freedom in the skiplist models; only one at a time, they share a port). A TLC run that prints no state count checked nothing: Quint's translation fails silently once a file holds too many instances of a large model.
+`spec/` holds Quint models, described in `spec/README.md` with their results: the queue (`shared_q.qnt`), the queue under ARM weak memory (`weak_mem.qnt`, with node reuse through the free list and the LIFO stack `queue_reuse_wm.qnt`, and reading the head item's time and id while removes reuse its data slot `queue_head_wm.qnt`), the bucket allocator (`data_alloc.qnt`), extent growth (`extent.qnt`, and under ARM weak memory `extent_wm.qnt`), the map protocol including growth and eviction (`shared_map.qnt`), the map under ARM weak memory (`shared_map_wm.qnt`, its deferred release of retired indexes in `map_defer_wm.qnt`, and change notification with the token mark in `map_notify_wm.qnt`), the splitting allocator (`split_alloc.qnt`, and under ARM weak memory `split_alloc_wm.qnt`) and a proposed lock-free skiplist that has no C implementation yet (`shared_skiplist.qnt`, its configurations, rule-removed variants, eviction, range scans and node-pool free lists in `shared_skiplist_configs.qnt`, `shared_skiplist_configs2.qnt`, `shared_skiplist_variants.qnt`, `shared_skiplist_evict.qnt`, `shared_skiplist_scan.qnt` and `shared_skiplist_pool.qnt`, and under ARM weak memory `shared_skiplist_wm.qnt`, with its configurations in `shared_skiplist_wm_configs.qnt`, variants in `shared_skiplist_wm_variants.qnt` and `shared_skiplist_wm_put_variants.qnt`, and eviction and scans in `shared_skiplist_wm_evict.qnt`, `shared_skiplist_wm_evict_variants.qnt` and `shared_skiplist_wm_scan_variants.qnt`, crashes in `shared_skiplist_wm_crash.qnt` and node pools in `shared_skiplist_wm_pool.qnt`). Run with `quint run` (random simulation) or `quint verify --backend tlc` (exhaustive, with `--invariant safety`, or `--temporal progress` for lock-freedom in the skiplist models; only one at a time, they share a port). A TLC run that prints no state count checked nothing: Quint's translation fails silently once a file holds too many instances of a large model.
 
 ## Code Modification Guidelines
 
@@ -222,7 +224,7 @@ The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is corr
 - Configurable max queue depth (limited by semaphore count max)
 - Separate event listeners for: initial add, add-to-empty, remove-from-full, queue empty, depth levels, time limits
 - Blocked calls can use real-time signals for demand/pull processing
-- Timestamp tracking and idle time checking
+- Timestamp tracking and idle time checking, and the age and id of the oldest item (`shr_q_head`)
 - Optional discard of expired items based on time limit
 - CoDel and adaptive LIFO algorithms for traffic spike smoothing
 - Vector operations (add/remove multiple items atomically) with type metadata

@@ -1250,6 +1250,83 @@ void test_adaptive_lifo()
     free(item.buffer);
 }
 
+static void test_head(void)
+{
+    shr_q_s *q = NULL;
+    sq_item_s item = {0};
+    struct timespec added, before, after;
+    long id = 0, id1 = 0, id2 = 0;
+
+    shm_unlink("testq");
+    assert(shr_q_create(&q, "testq", 0, SQ_READWRITE) == SH_OK);
+    assert(shr_q_head(NULL, &added, &id) == SH_ERR_ARG);
+    assert(shr_q_head(q, NULL, &id) == SH_ERR_ARG);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    // the front item stays the same until it is removed
+    clock_gettime(CLOCK_REALTIME, &before);
+    assert(shr_q_add(q, "test1", 5) == SH_OK);
+    clock_gettime(CLOCK_REALTIME, &after);
+    assert(shr_q_add(q, "test2", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id1) == SH_OK);
+    assert(timespeccmp(&added, &before, >=) && timespeccmp(&added, &after, <=));
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    assert(shr_q_head(q, &added, NULL) == SH_OK);
+    assert(shr_q_count(q) == 2);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test1", 5) == 0);
+    assert(shr_q_head(q, &added, &id2) == SH_OK);
+    assert(id2 != id1);
+    assert(timespeccmp(&added, &after, >=));
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    // adaptive LIFO at level 0: every item is on the stack, the top is reported
+    assert(shr_q_limit_lifo(q, true) == SH_OK);
+    assert(shr_q_add(q, "test1", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id1) == SH_OK);
+    assert(shr_q_add(q, "test2", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id2) == SH_OK);
+    assert(id2 != id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test2", 5) == 0);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    // at level 2: the first two items are queued, later ones stacked, and
+    // the front of the queue is reported while it has items
+    assert(shr_q_level(q, 2) == SH_OK);
+    assert(shr_q_add(q, "test1", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id1) == SH_OK);
+    assert(shr_q_add(q, "test2", 5) == SH_OK);
+    assert(shr_q_add(q, "test3", 5) == SH_OK);
+    assert(shr_q_add(q, "test4", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test4", 5) == 0);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test3", 5) == 0);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test1", 5) == 0);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id != id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    free(item.buffer);
+    assert(shr_q_destroy(&q) == SH_OK);
+}
+
+
 int main(void)
 {
     set_signal_handlers();
@@ -1295,6 +1372,7 @@ int main(void)
     test_expiration_discard();
     test_codel_algorithm();
     test_adaptive_lifo();
+    test_head();
 
     return 0;
 }

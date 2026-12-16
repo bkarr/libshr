@@ -82,7 +82,8 @@ char *cmd_str[] = {
     "level",
     "limit",
     "call",
-    "pull"
+    "pull",
+    "head"
 };
 
 typedef enum cmd_codes {
@@ -99,6 +100,7 @@ typedef enum cmd_codes {
     LIMIT,
     CALL,
     PULL,
+    HEAD,
     CODE_MAX
 } cmd_code_e;
 
@@ -250,6 +252,18 @@ void sharedq_help_pull()
 }
 
 
+void sharedq_help_head()
+{
+    printf("sharedq [modifiers] head <name>\n");
+    printf("\n  --prints the age and unique id of the oldest item, without removing it\n");
+    printf("\n  where:\n");
+    printf("  <name>\t\tname of queue\n");
+    printf("\n   modifiers\t\t effects\n");
+    printf("  -----------\t\t---------\n");
+    printf("  -h\t\t\tprints help for the specified command\n");
+}
+
+
 void sharedq_help(int argc, char *argv[], int index)
 {
     printf("sharedq [modifiers] <cmd>\n");
@@ -259,6 +273,7 @@ void sharedq_help(int argc, char *argv[], int index)
     printf("  create\t\tcreate queue\n");
     printf("  destroy\t\tdestroy queue\n");
     printf("  drain\t\t\tdrains items in queue\n");
+    printf("  head\t\t\tage and id of the oldest item\n");
     printf("  help\t\t\tprint list of commands\n");
     printf("  level\t\t\tset event depth level\n");
     printf("  limit\t\t\tset limit for timelimit event\n");
@@ -1413,6 +1428,59 @@ void sharedq_pull(int argc, char *argv[], int index)
 }
 
 
+void sharedq_head(int argc, char *argv[], int index)
+{
+    if ((argc - index + 1) != 3)
+    {
+        sharedq_help_head();
+        return;
+    }
+
+    modifiers_s param = parse_modifiers(argc, argv, index, "h");
+
+    if (param.help)
+    {
+        sharedq_help_head();
+        return;
+    }
+
+    shr_q_s *q = NULL;
+    sh_status_e status = shr_q_open(&q, argv[index + 1], SQ_READ_ONLY);
+    if (status == SH_ERR_EXIST) {
+        printf("sharedq:  queue name does not exist\n");
+        return;
+    }
+    if (status != SH_OK) {
+        printf("sharedq:  unable to open queue\n");
+        return;
+    }
+
+    struct timespec added;
+    struct timespec now;
+    struct timespec age;
+    long id = 0;
+    status = shr_q_head(q, &added, &id);
+    clock_gettime(CLOCK_REALTIME, &now);
+
+    if (status == SH_ERR_EMPTY) {
+        printf("sharedq:  queue is empty\n");
+    } else if (status != SH_OK) {
+        printf("sharedq:  unable to read head of queue\n");
+    } else {
+        age.tv_sec = now.tv_sec - added.tv_sec;
+        age.tv_nsec = now.tv_nsec - added.tv_nsec;
+        if (age.tv_nsec < 0) {
+            age.tv_sec--;
+            age.tv_nsec += 1000000000;
+        }
+        printf("age %li.%09li id %li count %li\n", (long)age.tv_sec, age.tv_nsec,
+               id, shr_q_count(q));
+    }
+
+    shr_q_close(&q);
+}
+
+
 cmd_f cmds[] = {
     sharedq_help,
     sharedq_create,
@@ -1427,6 +1495,7 @@ cmd_f cmds[] = {
     sharedq_limit,
     sharedq_call,
     sharedq_pull,
+    sharedq_head,
 };
 
 

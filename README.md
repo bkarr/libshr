@@ -21,6 +21,7 @@ events
 - Configurable performance related events for monitoring
 - Ability to clean items older than a specified time limit from front of queue
 - Can return time stamp for the last time the queue empty if not currently empty
+- Can return the time the oldest item was added and its unique id, without removing it, to measure its age and to tell a stalled queue (same id) from a busy one
 - Can be configured to discard items that have exceeded time limit
 - Implemented [CoDel and adaptive LIFO](http://queue.acm.org/detail.cfm?id=2839461) algorithms for smoothing traffic spikes
 - Test name to verify that it is a valid queue

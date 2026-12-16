@@ -1674,6 +1674,111 @@ static sh_status_e enq_release_gate(
 }
 
 
+/*
+    read the header of the first item of a list: the item queue (first is
+    HEAD, the dummy node before the first item) or the adaptive LIFO stack
+    (first is STACK_HEAD, the node holding the top item)
+
+    A remove takes the item with a DWCAS on ( first, counter ) and frees its
+    node and data slot only after that, and the counter changes on every
+    DWCAS. So if first and counter are unchanged after the header has been
+    read, the item was still in the list, its data slot not freed, and the
+    header is its own. The ORDER_READS() before the re-read is needed on ARM:
+    a header read from a reused data slot was written after the remove's
+    DWCAS, and once that write has been read the re-read must see the DWCAS
+    (spec/queue_head_wm.qnt, qhw_reuse_no_fence).
+
+    returns 1 with the header read, 0 if the list is empty, -1 if the list
+    changed while it was read (try again)
+*/
+static int read_first_item(
+
+    shr_q_s *q,                 // pointer to queue -- not NULL
+    long first,                 // HEAD or STACK_HEAD
+    long counter,               // HEAD_CNT or STACK_HD_CNT
+    bool stack,                 // first names the item's node, not the one before
+    struct timespec *added,     // out: time the item was added
+    long *id                    // out: unique id of the item
+
+)   {
+
+    long *array = q->current->array;
+    long gen = ALOAD( &array[ counter ] );
+    long top = ALOAD( &array[ first ] );
+    ORDER_READS();      // as in fifo_remove and lifo_remove
+    long node = top;
+
+    if ( stack ) {
+
+        if ( top == 0 ) {
+
+            return 0;
+        }
+
+    } else {
+
+        if ( top == ALOAD( &array[ TAIL ] ) ) {
+
+            return 0;
+        }
+
+        // the node after the dummy holds the first item
+        view_s view = insure_in_range( (shr_base_s*) q, top );
+
+        if ( view.slot == 0 ) {
+
+            return -1;
+        }
+
+        node = ALOAD( &view.extent->array[ top ] );
+
+        if ( node < HDR_END || node == top ) {
+
+            return -1;
+        }
+    }
+
+    view_s view = insure_in_range( (shr_base_s*) q, node + VALUE_OFFSET );
+
+    if ( view.slot == 0 ) {
+
+        return -1;
+    }
+
+    long data_slot = ALOAD( &view.extent->array[ node + VALUE_OFFSET ] );
+
+    if ( data_slot < HDR_END ) {
+
+        return -1;
+    }
+
+    view = insure_in_range( (shr_base_s*) q, data_slot + DATA_HDR - 1 );
+
+    if ( view.slot == 0 ) {
+
+        return -1;
+    }
+
+    long *data = view.extent->array;
+    struct timespec ts = {
+        .tv_sec = ALOAD( &data[ data_slot + TM_SEC ] ),
+        .tv_nsec = ALOAD( &data[ data_slot + TM_NSEC ] )
+    };
+    long uid = ALOAD( &data[ data_slot + UID ] );
+
+    ORDER_READS();
+
+    if ( ALOAD( &array[ counter ] ) != gen || ALOAD( &array[ first ] ) != top ) {
+
+        return -1;
+    }
+
+    *added = ts;
+    *id = uid;
+    return 1;
+}
+
+
 static inline void guard_q_memory(
 
     shr_q_s *q          // pointer to queue
@@ -3203,6 +3308,74 @@ extern sh_status_e shr_q_last_empty(
 
     *timestamp = *(struct timespec *) &array[ EMPTY_SEC ];
     unguard_q_memory( q );
+    return SH_OK;
+}
+
+
+/*
+    shr_q_head -- time and unique id of the oldest item on the queue
+
+    Reads the item at the front of the item queue without removing it: the
+    oldest item, so its age is the current time (CLOCK_REALTIME, the clock
+    that stamps items) less added. In adaptive LIFO mode, items added while
+    the depth was at or above the level are kept on a stack and removed first;
+    the item reported is still the front of the queue, and only if every item
+    is on the stack is it the top of the stack, the newest.
+
+    Two reads that return the same id saw the same item at the front: nothing
+    was removed from the front between them. Ids are unique but not
+    consecutive, so their difference is not a count of items.
+
+    returns sh_status_e:
+
+    SH_OK           on success
+    SH_ERR_ARG      if q or added is NULL
+    SH_ERR_EMPTY    if the queue is empty
+*/
+extern sh_status_e shr_q_head(
+
+    shr_q_s *q,                 // pointer to queue struct -- not NULL
+    struct timespec *added,     // set to the time the item was added -- not NULL
+    long *id                    // set to the unique id of the item, or NULL
+
+)   {
+
+    if ( q == NULL || added == NULL ) {
+
+        return SH_ERR_ARG;
+    }
+
+    guard_q_memory( q );
+
+    struct timespec ts;
+    long uid = 0;
+    int found;
+
+    do {
+
+        found = read_first_item( q, HEAD, HEAD_CNT, false, &ts, &uid );
+
+        if ( found == 0 ) {
+
+            found = read_first_item( q, STACK_HEAD, STACK_HD_CNT, true, &ts, &uid );
+        }
+
+    } while ( found < 0 );
+
+    unguard_q_memory( q );
+
+    if ( found == 0 ) {
+
+        return SH_ERR_EMPTY;
+    }
+
+    *added = ts;
+
+    if ( id != NULL ) {
+
+        *id = uid;
+    }
+
     return SH_OK;
 }
 
