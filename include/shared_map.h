@@ -198,6 +198,28 @@ extern sm_item_s shr_map_scan(
 );
 
 
+extern long shr_map_changes(
+    shr_map_s *map              // pointer to map struct -- not NULL
+);
+
+
+extern long shr_map_mark(
+    shr_map_s *map              // pointer to map struct -- not NULL
+);
+
+
+extern sh_status_e shr_map_wait(
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    long seen,                  // count returned by shr_map_changes
+    struct timespec *timeout    // relative time limit, or NULL for none
+);
+
+
+extern sh_status_e shr_map_wake(
+    shr_map_s *map              // pointer to map struct -- not NULL
+);
+
+
 extern sm_item_s shr_map_update(
     shr_map_s *map,			    // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL

@@ -38,6 +38,10 @@ for optimistic concurrency
 - Read part of one field, or just the types and lengths of the fields, without
 copying the whole value
 - The index grows as the map fills; any process in a call helps the move
+- Wait for changes without polling: `shr_map_wait` sleeps until the map's
+count of changes moves, in any process, and `shr_map_mark` with
+`shr_map_scan` lists exactly what was added or replaced since the last
+round (removals wake the wait but are not listed)
 - Scan the map, or the keys under a prefix, one entry per call with a cursor
 (`shr_map_scan`); optionally only entries written after a given token, or
 keys without values.  A key present for the whole scan is returned at least
@@ -162,7 +166,9 @@ unless `-f` (before the other arguments) makes it refuse instead of evicting.
 With `-s` every tenth key is added first and never removed, and another thread
 scans the map over and over while the others work; each scan must return
 every one of those keys (unless the map evicts), and every value it returns is
-checked.
+checked.  With `-w` a thread follows the map with `shr_map_changes`,
+`shr_map_mark`, `shr_map_scan` and `shr_map_wait`, and at the end must hold
+the latest version of every key.
 
 On the same laptop 8 threads make about 6 million calls per second on a map of
 a few thousand keys, and 4 to 5 million while filling a map of 100,000 keys

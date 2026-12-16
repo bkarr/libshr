@@ -32,6 +32,8 @@ THE SOFTWARE.
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <time.h>
 
 #include "shared_int.h"
 #include <shared_map.h>
@@ -2733,6 +2735,134 @@ static void test_scan( void ) {
 }
 
 
+static void put_key( shr_map_s *map, char *key, char *value ) {
+
+    void *buffer = NULL;
+    size_t buff_size = 0;
+    sm_item_s item = shr_map_put( map, (uint8_t*) key, strlen( key ), value, strlen( value ),
+                                  &buffer, &buff_size );
+    assert( item.status == SH_OK );
+    free( buffer );
+}
+
+
+static double elapsed( struct timespec *since ) {
+
+    struct timespec now;
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return ( now.tv_sec - since->tv_sec ) + ( now.tv_nsec - since->tv_nsec ) / 1e9;
+}
+
+
+static void test_notify( void ) {
+
+    shr_map_s *map = NULL;
+    void *buffer = NULL;
+    size_t buff_size = 0;
+    struct timespec short_wait = { .tv_sec = 0, .tv_nsec = 50000000 };
+    struct timespec start;
+
+    assert( shr_map_create( &map, "testnotify", 0 ) == SH_OK );
+    assert( shr_map_changes( NULL ) == -1 );
+    assert( shr_map_wait( NULL, 0, NULL ) == SH_ERR_ARG );
+    struct timespec bad = { .tv_sec = 0, .tv_nsec = 1000000000L };
+    assert( shr_map_wait( map, 0, &bad ) == SH_ERR_ARG );
+
+    // every change counts once, reads do not
+    long c0 = shr_map_changes( map );
+    put_key( map, "one", "1" );
+    assert( shr_map_changes( map ) == c0 + 1 );
+    put_key( map, "one", "uno" );                // replace
+    assert( shr_map_changes( map ) == c0 + 2 );
+    assert( shr_map_get( map, (uint8_t*) "one", 3, &buffer, &buff_size ).status == SH_OK );
+    assert( shr_map_changes( map ) == c0 + 2 );
+    assert( shr_map_remove( map, (uint8_t*) "one", 3, &buffer, &buff_size ).status == SH_OK );
+    assert( shr_map_changes( map ) == c0 + 3 );
+    assert( shr_map_remove( map, (uint8_t*) "one", 3, &buffer, &buff_size ).status != SH_OK );
+    assert( shr_map_changes( map ) == c0 + 3 );
+    assert( shr_map_wake( map ) == SH_OK );
+    assert( shr_map_changes( map ) == c0 + 4 );
+
+    // a count already passed returns at once; an unchanged one times out
+    assert( shr_map_wait( map, c0, NULL ) == SH_OK );
+    clock_gettime( CLOCK_MONOTONIC, &start );
+    assert( shr_map_wait( map, shr_map_changes( map ), &short_wait ) == SH_ERR_EMPTY );
+    assert( elapsed( &start ) >= 0.045 );
+
+    // a change in another process wakes a waiter here
+    long seen = shr_map_changes( map );
+    pid_t child = fork();
+    assert( child >= 0 );
+    if ( child == 0 ) {
+
+        shr_map_s *other = NULL;
+        usleep( 100000 );
+        if ( shr_map_open( &other, "testnotify" ) != SH_OK ) {
+
+            _exit( 1 );
+        }
+        put_key( other, "two", "2" );
+        shr_map_close( &other );
+        _exit( 0 );
+    }
+
+    struct timespec long_wait = { .tv_sec = 5, .tv_nsec = 0 };
+    clock_gettime( CLOCK_MONOTONIC, &start );
+    assert( shr_map_wait( map, seen, &long_wait ) == SH_OK );
+    assert( elapsed( &start ) < 4.0 );
+    int wstatus = 0;
+    assert( waitpid( child, &wstatus, 0 ) == child && WIFEXITED( wstatus ) &&
+            WEXITSTATUS( wstatus ) == 0 );
+    assert( shr_map_changes( map ) == seen + 1 );
+
+    // shr_map_wake from another process ends a wait without limit
+    seen = shr_map_changes( map );
+    child = fork();
+    assert( child >= 0 );
+    if ( child == 0 ) {
+
+        shr_map_s *other = NULL;
+        usleep( 100000 );
+        if ( shr_map_open( &other, "testnotify" ) != SH_OK ) {
+
+            _exit( 1 );
+        }
+        shr_map_wake( other );
+        shr_map_close( &other );
+        _exit( 0 );
+    }
+
+    assert( shr_map_wait( map, seen, NULL ) == SH_OK );
+    assert( waitpid( child, &wstatus, 0 ) == child && WEXITSTATUS( wstatus ) == 0 );
+
+    // the feed: a call that ends alone raises the mark past every token
+    // drawn, so a scan after it returns only later writes
+    long mark = shr_map_mark( map );
+    sm_item_s item = shr_map_get( map, (uint8_t*) "two", 3, &buffer, &buff_size );
+    assert( item.status == SH_OK );
+    assert( mark >= item.token );
+    put_key( map, "three", "3" );
+    put_key( map, "two", "deux" );
+    uint64_t cursor = 0;
+    int found = 0;
+    while ( true ) {
+
+        item = shr_map_scan( map, &cursor, NULL, 0, mark, SM_SCAN_KEYS_ONLY, &buffer, &buff_size );
+        if ( item.status != SH_OK ) {
+
+            break;
+        }
+        assert( item.token > mark );
+        found++;
+    }
+    assert( item.status == SH_ERR_EMPTY );
+    assert( found == 2 );
+
+    free( buffer );
+    assert( shr_map_destroy( &map ) == SH_OK );
+}
+
+
 int main( void ) {
 
     /*
@@ -2770,6 +2900,7 @@ int main( void ) {
     assert( status == SH_OK );
     test_fail_when_full();
     test_scan();
+    test_notify();
 
     return 0;
 }

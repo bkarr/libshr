@@ -33,8 +33,10 @@ THE SOFTWARE.
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <linux/futex.h>
 
 #include <shared_map.h>
 #include "shared_int.h"
@@ -64,7 +66,7 @@ enum shr_map_constants
     BUCKET_COUNT = 20,          // number of items indexable by hash bucket
     PAIR_IDX_SZ = 2,            // size of an entry in slots
     BUCKET_SIZE = 64,           // bucket size in slots, a power of 2 (20 slots spare)
-    MPVERSION = 3,              // map memory layout version
+    MPVERSION = 4,              // map memory layout version
     EVICT_SCAN = 256,           // most buckets scanned for one eviction
     EVICT_SAMPLE = 12,          // entries of a usable size compared by age
     EVICT_TRIES = 8,            // evictions attempted for one allocation
@@ -136,9 +138,14 @@ enum shr_map_disp
     EVICT_HAND,             // next bucket to scan for an entry to evict
     GROW_RETRY,             // ID_CNTR value before which growth is not retried
     PAIR_SLOTS,             // slots allocated to the pairs of live entries
+    CHANGES,                // first 4 bytes, a futex word: count of changes << 1, asleep bit
+    TOKEN_MARK,             // every token below this belongs to a call that has ended
     HDR_END,                // end of map header
 
 };
+
+#define CHG_ASLEEP  1u      // a waiter is asleep on CHANGES
+#define CHG_STEP    2u      // one change
 
 
 // map flags, in the SEED slot above the 32 bits of the seed
@@ -617,7 +624,13 @@ static void defer_index(
 }
 
 
-static void release_deferred(
+/*
+    release_deferred -- ends a call: takes the retired indexes, lowers the
+    count of calls in progress, and frees them if this call was alone
+
+    returns true if no other call was in progress
+*/
+static bool release_deferred(
 
     shr_map_s *map      // pointer to map
 
@@ -639,7 +652,7 @@ static void release_deferred(
         long *tp = reach( map, tbl, TBL_SEGS + 1 );
         if ( tp == NULL ) {
 
-            return;
+            return alone;
         }
 
         long next = tp[ TBL_DEFER ];
@@ -655,6 +668,8 @@ static void release_deferred(
 
         tbl = next;
     }
+
+    return alone;
 }
 
 
@@ -678,13 +693,29 @@ static void unguard_map_memory(
 
     atomictype *hdr = (atomictype*) map->current->array;
 
+    // read before the AFS: a call that starts after it draws tokens at or
+    // above this, and one that drew below it is either still counted or done
+    long next_token = ALOAD( &hdr[ ID_CNTR ] );
+    bool alone;
+
     if ( ALOAD( &hdr[ DEFER_HEAD ] ) == 0 ) {
 
-        ( void ) AFS( &hdr[ ACCESSORS ], 1 );
+        alone = ( AFS( &hdr[ ACCESSORS ], 1 ) == 1 );
 
     } else {
 
-        release_deferred( map );
+        alone = release_deferred( map );
+    }
+
+    if ( alone ) {
+
+        // no call was in progress: every token below next_token is published
+        // or abandoned (see spec/map_notify_wm.qnt)
+        long mark = ALOAD( &hdr[ TOKEN_MARK ] );
+        while ( mark < next_token && !CAS( &hdr[ TOKEN_MARK ], &mark, next_token ) ) {
+
+            continue;
+        }
     }
 
     release_prev_extents( (shr_base_s*) map );
@@ -1903,6 +1934,40 @@ static long *locate_bucket(
 
 
 /*
+    note_change -- counts a change that has taken effect, and wakes waiters
+
+    Called after the DWCAS that makes a change (publish, replace, or marking
+    an entry dead), so a waiter that sees the new count and then scans finds
+    the change.  The system call is made only if a waiter has set the asleep
+    bit since the last wake.
+*/
+static inline uint32_t *change_word(
+
+    shr_map_s *map      // pointer to map
+
+)   {
+
+    return (uint32_t*) &map->current->array[ CHANGES ];
+}
+
+
+static void note_change(
+
+    shr_map_s *map      // pointer to map
+
+)   {
+
+    uint32_t *word = change_word( map );
+    uint32_t old = __atomic_fetch_add( word, CHG_STEP, __ATOMIC_ACQ_REL );
+    if ( old & CHG_ASLEEP ) {
+
+        ( void ) __atomic_fetch_and( word, ~CHG_ASLEEP, __ATOMIC_ACQ_REL );
+        ( void ) syscall( SYS_futex, word, FUTEX_WAKE, INT_MAX, NULL, NULL, 0 );
+    }
+}
+
+
+/*
     retire_entry -- completes removal of an entry this thread has marked dead
 */
 static void retire_entry(
@@ -1913,6 +1978,7 @@ static void retire_entry(
 
 )   {
 
+    note_change( map );
     ( void ) AFS( &map->current->array[ COUNT ], 1 );
     ( void ) AFS( &map->current->array[ PAIR_SLOTS ], entry_slots( pr->seen.low ) );
     if ( release ) {
@@ -2263,6 +2329,7 @@ static sm_item_s map_store(
                 continue;
             }
 
+            note_change( map );
             ( void ) AFA( &map->current->array[ PAIR_SLOTS ],
                           ( 1L << class ) - entry_slots( pr.seen.low ) );
             ( void ) free_data_slots( (shr_base_s*)map, pr.pair );
@@ -2326,6 +2393,7 @@ static sm_item_s map_store(
         DWORD after = { .low = pr.word.low | ( 1L << claimed ), .high = pr.word.high + 1 };
         if ( DWCAS( (DWORD*) &bkt[ BITMAP ], &before, after ) ) {
 
+            note_change( map );
             ( void ) AFA( &map->current->array[ COUNT ], 1 );
             ( void ) AFA( &map->current->array[ PAIR_SLOTS ], 1L << class );
             result.status = SH_OK;
@@ -3437,6 +3505,188 @@ extern sm_item_s shr_map_scan(
 
     unguard_map_memory( map );
     return result;
+}
+
+
+/*
+    shr_map_changes -- returns the count of changes made to the map
+
+    Every add, put, update, delete, remove and eviction counts one change,
+    after it has taken effect; so does shr_map_wake.  The count wraps, so
+    compare it only for equality.  Pass it to shr_map_wait to wait for the
+    next change.
+
+    returns the count, or -1 if map is NULL
+*/
+extern long shr_map_changes(
+
+    shr_map_s *map              // pointer to map struct -- not NULL
+
+)   {
+
+    if ( map == NULL ) {
+
+        return -1;
+    }
+
+    return __atomic_load_n( change_word( map ), __ATOMIC_ACQUIRE ) >> 1;
+}
+
+
+/*
+    shr_map_mark -- returns a token below every entry not yet published
+
+    Every write whose entry is published after this call has a token
+    greater than the value returned.  So a reader that takes the mark before
+    a scan, and passes it as after_token to its next scan, misses no change:
+
+        long after = 0;
+        while ( running ) {
+            long seen = shr_map_changes( map );
+            long mark = shr_map_mark( map );
+            ... shr_map_scan( ..., after, ... ) to the end ...
+            after = mark;
+            shr_map_wait( map, seen, &timeout );
+        }
+
+    Removed keys are not reported by a scan; shr_map_wait still wakes for
+    them.  The mark rises only when a call ends with no other call in
+    progress, so under constant overlapping calls, or after a process has
+    died inside a call, it lags: scans then return entries the reader has
+    already seen, never fewer than they should.
+
+    returns the mark, or -1 if map is NULL
+*/
+extern long shr_map_mark(
+
+    shr_map_s *map              // pointer to map struct -- not NULL
+
+)   {
+
+    if ( map == NULL ) {
+
+        return -1;
+    }
+
+    long mark = ALOAD( &map->current->array[ TOKEN_MARK ] );
+    return mark > 0 ? mark - 1 : 0;
+}
+
+
+/*
+    shr_map_wait -- waits until the count of changes differs from seen
+
+    Returns at once if it differs already.  The wait sleeps in the kernel
+    (a futex on the shared count), and holds nothing of the map that other
+    calls wait for.  timeout is a relative time; NULL waits without limit.
+    A signal does not end the wait early.
+
+    returns sh_status_e:
+
+    SH_OK           the count differs from seen
+    SH_ERR_EMPTY    the timeout expired first
+    SH_ERR_ARG      map is NULL, or timeout is invalid
+    SH_ERR_SYS      the futex call failed
+*/
+extern sh_status_e shr_map_wait(
+
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    long seen,                  // count returned by shr_map_changes
+    struct timespec *timeout    // relative time limit, or NULL for none
+
+)   {
+
+    if ( map == NULL ||
+         ( timeout != NULL &&
+           ( timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L ) ) ) {
+
+        return SH_ERR_ARG;
+    }
+
+    struct timespec end = { 0 };
+    if ( timeout != NULL ) {
+
+        clock_gettime( CLOCK_MONOTONIC, &end );
+        timespecadd( &end, timeout, &end );
+    }
+
+    // keep this handle's extents mapped while asleep, but not the map-wide
+    // count of calls in progress, which would hold back the mark and the
+    // release of retired indexes
+    ( void ) AFA( &map->accessors, 1 );
+    uint32_t *word = change_word( map );
+    uint32_t want = (uint32_t) seen << 1;
+    sh_status_e status = SH_OK;
+
+    while ( true ) {
+
+        uint32_t w = __atomic_load_n( word, __ATOMIC_ACQUIRE );
+        if ( ( w & ~CHG_ASLEEP ) != want ) {
+
+            break;
+        }
+
+        if ( !( w & CHG_ASLEEP ) &&
+             !__atomic_compare_exchange_n( word, &w, w | CHG_ASLEEP, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) ) {
+
+            continue;
+        }
+
+        struct timespec left;
+        struct timespec *limit = NULL;
+        if ( timeout != NULL ) {
+
+            struct timespec now;
+            clock_gettime( CLOCK_MONOTONIC, &now );
+            if ( timespeccmp( &now, &end, >= ) ) {
+
+                status = SH_ERR_EMPTY;
+                break;
+            }
+
+            timespecsub( &end, &now, &left );
+            limit = &left;
+        }
+
+        // the kernel sleeps only if the word still holds want with the bit
+        if ( syscall( SYS_futex, word, FUTEX_WAIT, want | CHG_ASLEEP, limit, NULL, 0 ) < 0 &&
+             errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT ) {
+
+            status = SH_ERR_SYS;
+            break;
+        }
+    }
+
+    ( void ) AFS( &map->accessors, 1 );
+    return status;
+}
+
+
+/*
+    shr_map_wake -- counts a change without making one, waking every waiter
+
+    Every call waiting in shr_map_wait on this map, in any process, returns.
+    Useful at shutdown, so that waiting threads need not time out.
+
+    returns sh_status_e:
+
+    SH_OK           on success
+    SH_ERR_ARG      map is NULL
+*/
+extern sh_status_e shr_map_wake(
+
+    shr_map_s *map              // pointer to map struct -- not NULL
+
+)   {
+
+    if ( map == NULL ) {
+
+        return SH_ERR_ARG;
+    }
+
+    note_change( map );
+    return SH_OK;
 }
 
 

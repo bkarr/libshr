@@ -76,7 +76,8 @@ char *cmd_str[] = {
     "attr",
     "select",
     "load",
-    "dump"
+    "dump",
+    "watch"
 };
 
 typedef enum cmd_codes {
@@ -94,6 +95,7 @@ typedef enum cmd_codes {
     SELECT,
     LOAD,
     DUMP,
+    WATCH,
     CODE_MAX
 } cmd_code_e;
 
@@ -285,6 +287,7 @@ void sharedmap_help(int argc, char *argv[], int index)
     printf("  remove\t\tremove key and print its value\n");
     printf("  select\t\tprint part of one field of a value\n");
     printf("  update\t\treplace value if unchanged since token\n");
+    printf("  watch\t\t\tprint keys and values as they change\n");
     printf("\n   modifiers\t\t effects\n");
     printf("  -----------\t\t---------\n");
     printf("  -h\t\t\tprints help for the specified command\n");
@@ -1181,6 +1184,85 @@ void sharedmap_dump(int argc, char *argv[], int index)
 }
 
 
+void sharedmap_help_watch()
+{
+    printf("sharedmap [modifiers] watch <name> [<prefix>]\n");
+    printf("\n  --prints every key and value of a map, or those whose key begins with\n");
+    printf("  prefix, then each key that is added or replaced, with its new value,\n");
+    printf("  until interrupted.  Output is in the format of dump.  Removed keys are\n");
+    printf("  not printed, and a key may be printed again with a value already shown.\n");
+    printf("\n   modifiers\t\t effects\n");
+    printf("  -----------\t\t---------\n");
+    printf("  -h\t\t\tprints help for the specified command\n");
+    printf("  -k\t\t\tprints keys only\n");
+    printf("  -v\t\t\tprints token, type and length before each key\n");
+}
+
+
+void sharedmap_watch(int argc, char *argv[], int index)
+{
+    if ((argc - index + 1) < 3 || (argc - index + 1) > 4) {
+        sharedmap_help_watch();
+        return;
+    }
+
+    modifiers_s param = parse_modifiers(argc, argv, index, "hkv");
+    if (param.help) {
+        sharedmap_help_watch();
+        return;
+    }
+
+    shr_map_s *map = open_map(argv[index + 1]);
+    if (map == NULL) {
+        return;
+    }
+
+    char *prefix = ((argc - index + 1) == 4) ? argv[index + 2] : NULL;
+    size_t plen = prefix ? strlen(prefix) : 0;
+    void *buffer = NULL;
+    size_t size = 0;
+    long after = 0;
+
+    while (true) {
+        long seen = shr_map_changes(map);
+        long mark = shr_map_mark(map);
+        uint64_t cursor = 0;
+        while (true) {
+            sm_item_s item = shr_map_scan(map, &cursor, (uint8_t*)prefix, plen, after,
+                                          param.keys ? SM_SCAN_KEYS_ONLY : 0, &buffer, &size);
+            if (item.status == SH_ERR_EMPTY) {
+                break;
+            }
+            if (!report_status(item.status, "watch")) {
+                free(buffer);
+                shr_map_close(&map);
+                return;
+            }
+            if (param.verbose) {
+                printf("%ld\t%s\t%zu\t", item.token, type_name(item.type), item.vlength);
+            }
+            fwrite(item.key, 1, item.klength, stdout);
+            if (!param.keys) {
+                for (int i = 0; i < item.vcount && item.vector != NULL; i++) {
+                    putchar('\t');
+                    fwrite(item.vector[i].base, 1, item.vector[i].len, stdout);
+                }
+            }
+            putchar('\n');
+        }
+        fflush(stdout);
+        after = mark;
+        if (shr_map_wait(map, seen, NULL) == SH_ERR_SYS) {
+            printf("sharedmap:  wait failed\n");
+            break;
+        }
+    }
+
+    free(buffer);
+    shr_map_close(&map);
+}
+
+
 cmd_f cmds[] = {
     sharedmap_help,
     sharedmap_create,
@@ -1195,7 +1277,8 @@ cmd_f cmds[] = {
     sharedmap_attr,
     sharedmap_select,
     sharedmap_load,
-    sharedmap_dump
+    sharedmap_dump,
+    sharedmap_watch
 };
 
 

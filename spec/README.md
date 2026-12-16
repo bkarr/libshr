@@ -792,6 +792,53 @@ the code does and what makes it hold.  `mdw_grow_get_plain` shows the guard's
 Not modelled: the deferred list's walk after a process has died inside a
 call (it then never frees), the buckets inside an index, and the allocator.
 
+### Change notification under weak memory
+
+`map_notify_wm.qnt` checks `shr_map_changes`, `shr_map_wait`, `shr_map_mark`
+and the feed loop documented above `shr_map_mark`, on the memory model of
+`map_defer_wm.qnt`. Writers guard the call and draw a token, publish the
+entry with a `DWCAS`, bump the change count (and, if a waiter set the asleep
+bit, clear it and wake every sleeper), then end the call: read `ID_CNTR`,
+`AFS` the count of calls in progress, and if that showed the call alone,
+raise the token mark. The reader loops: read the change count and the mark,
+scan (a guarded call reading every entry word) for tokens at or above the
+previous mark, then wait: if the count is unchanged, set the asleep bit with
+a `CAS` and sleep in the kernel only if the word still holds that value.
+
+- `noLostWake`: a sleeper waits on the count as it is now, unless a writer
+  that saw the asleep bit is about to wake it
+- `noMiss`: at quiescence, with the reader asleep, the value each entry holds
+  was returned by one of its scans
+
+The mark is needed because a writer draws its token before it publishes: a
+reader that used `ID_CNTR` as its mark skips a token drawn before the read
+and published after the scan passed it. The harness shows the same miss in
+the C (`shrmap_harness -w` with `ID_CNTR` as the mark fails in about 2 runs
+in 5).
+
+`WEAK = false` makes every load read the latest write; the variants fail
+without weak memory, and their counterexamples are then found quickly.
+
+| module                | setup                                               | states | result |
+|-----------------------|-----------------------------------------------------|--------|--------|
+| `mnw_put2`            | one writer writes its entry twice, against the reader | 166k | passes |
+| `mnw_two_sc`          | two writers, one write each, sequential consistency | 85k    | passes |
+| `mnw_two`             | two writers under weak memory                       | >41M   | no violation; stopped at depth 39, 4.4M queued |
+| `mnw_put2_note_first` | the count bumped before the entry is published      |        | fails `noMiss` |
+| `mnw_put2_idc`        | the reader uses `ID_CNTR` as its mark               |        | fails `noMiss` |
+| `mnw_two_late`        | the ending call reads `ID_CNTR` after its `AFS`     |        | fails `noMiss` |
+
+Witnesses `neverRaised`, `neverSlept` and `neverWoken` are violated in
+`mnw_put2`: the mark rises, the reader sleeps, and a writer wakes it.
+
+To keep the two-writer configuration small, a writer's guard and token
+draw are one step (a writer that holds the guard but has not drawn only
+makes other calls less often alone), and the reader starts in its loop.
+
+Not modelled: timeouts, `shr_map_wake` (a bump with no entry behind it), a
+waiter's extent count, more than one reader, and buckets: each writer has
+its own entry word, and a scan reads every entry word once.
+
 ## Skiplist (proposed protocol)
 
 `shared_skiplist.qnt` is a design model for a lock-free skiplist in shared

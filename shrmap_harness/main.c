@@ -81,6 +81,10 @@ static long iterations;
 static size_t max_size;
 static bool fail_full;          // the map refuses at its limit rather than evicting
 static bool scanning;           // a scanner thread runs alongside the workers
+static bool watching;           // a watcher thread follows changes alongside the workers
+static long *watched;           // per key: latest token the watcher saw
+static long watch_rounds;       // its scans
+static long watch_errors;       // wrong keys or values it was returned
 static volatile int workers_done;
 static long scans;              // full scans the scanner finished
 static long scanned;            // entries it was returned
@@ -298,11 +302,83 @@ static void *scanner(void *arg)
 }
 
 
+// follows the map as the documented feed loop does: changes, mark, a scan
+// of what was written after the last mark, then a wait; once the workers
+// are done it makes one more round, which must leave it with the latest
+// token of every key
+static void *watcher(void *arg)
+{
+    (void)arg;
+    shr_map_s *map = NULL;
+    void *buffer = NULL;
+    size_t size = 0;
+    struct timespec limit = { .tv_sec = 0, .tv_nsec = 20000000 };
+
+    if (shr_map_open(&map, MAPNAME) != SH_OK) {
+        fprintf(stderr, "watcher: unable to open map\n");
+        watch_errors++;
+        pthread_barrier_wait(&start_line);
+        return NULL;
+    }
+
+    pthread_barrier_wait(&start_line);
+
+    long after = 0;
+    bool last = false;
+    while (true) {
+        // read done before the round, so the round after it sees everything
+        bool done = __atomic_load_n(&workers_done, __ATOMIC_ACQUIRE);
+        long seen = shr_map_changes(map);
+        long mark = shr_map_mark(map);
+        uint64_t cursor = 0;
+        while (true) {
+            sm_item_s item = shr_map_scan(map, &cursor, NULL, 0, after, 0, &buffer, &size);
+            if (item.status == SH_ERR_EMPTY) {
+                break;
+            }
+            if (item.status != SH_OK) {
+                watch_errors++;
+                break;
+            }
+            char key[32] = {0};
+            long k = -1;
+            if (item.klength < sizeof(key)) {
+                memcpy(key, item.key, item.klength);
+                k = (strncmp(key, "key-", 4) == 0) ? atol(key + 4) : -1;
+            }
+            if (k < 0 || k >= key_count || !valid_value(item.value, item.vlength, k)) {
+                watch_errors++;
+                continue;
+            }
+            if (item.token > watched[k]) {
+                watched[k] = item.token;
+            }
+        }
+        watch_rounds++;
+        after = mark;
+        if (last) {
+            break;
+        }
+        last = done;
+        if (!done) {
+            shr_map_wait(map, seen, &limit);
+        }
+    }
+
+    free(buffer);
+    shr_map_close(&map);
+    return NULL;
+}
+
+
 static void usage(char *name)
 {
     printf("%s [-f] [-s] <threads> <keys> <iterations per thread> [<max size>]\n\n", name);
     printf("  -f            with a max size, refuse adds and puts at the limit\n");
     printf("                instead of evicting, so inserts less removes is checked\n");
+    printf("  -w            run a thread that follows changes with shr_map_changes,\n");
+    printf("                shr_map_mark, shr_map_scan and shr_map_wait; at the end it\n");
+    printf("                must hold the latest token of every key in the map\n");
     printf("  -s            add every tenth key first and never remove it, and run\n");
     printf("                a thread that scans the map repeatedly; each scan must\n");
     printf("                find all of those keys (unless the map evicts)\n");
@@ -322,6 +398,8 @@ int main(int argc, char **argv)
             fail_full = true;
         } else if (strcmp(argv[1], "-s") == 0) {
             scanning = true;
+        } else if (strcmp(argv[1], "-w") == 0) {
+            watching = true;
         } else {
             usage(name);
             return 1;
@@ -376,10 +454,13 @@ int main(int argc, char **argv)
     }
 
     pthread_t scan_thread;
+    pthread_t watch_thread;
+    watched = calloc(key_count, sizeof(long));
     pthread_t *threads = calloc(thread_count, sizeof(pthread_t));
     tallies = calloc(thread_count, sizeof(tally_s));
     if (threads == NULL || tallies == NULL ||
-        pthread_barrier_init(&start_line, NULL, thread_count + 1 + scanning) != 0) {
+        watched == NULL ||
+        pthread_barrier_init(&start_line, NULL, thread_count + 1 + scanning + watching) != 0) {
         fprintf(stderr, "%s: unable to set up threads\n", name);
         shr_map_destroy(&map);
         return 1;
@@ -391,6 +472,12 @@ int main(int argc, char **argv)
             shr_map_destroy(&map);
             return 1;
         }
+    }
+
+    if (watching && pthread_create(&watch_thread, NULL, watcher, NULL) != 0) {
+        fprintf(stderr, "%s: unable to start watcher\n", name);
+        shr_map_destroy(&map);
+        return 1;
     }
 
     if (scanning && pthread_create(&scan_thread, NULL, scanner, NULL) != 0) {
@@ -409,9 +496,13 @@ int main(int argc, char **argv)
         pthread_join(threads[i], NULL);
     }
     clock_gettime(CLOCK_REALTIME, &end);
+    __atomic_store_n(&workers_done, 1, __ATOMIC_RELEASE);
     if (scanning) {
-        __atomic_store_n(&workers_done, 1, __ATOMIC_RELEASE);
         pthread_join(scan_thread, NULL);
+    }
+    if (watching) {
+        shr_map_wake(map);      // so the watcher need not time out
+        pthread_join(watch_thread, NULL);
     }
 
     tally_s total = {0};
@@ -427,11 +518,15 @@ int main(int argc, char **argv)
     size_t size = 0;
     char key[32];
     long present = 0;
+    long stale = 0;
     for (long k = 0; k < key_count; k++) {
         int klen = snprintf(key, sizeof(key), "key-%ld", k);
         sm_item_s item = shr_map_get(map, (uint8_t*)key, klen, &buffer, &size);
         if (item.status == SH_OK) {
             present++;
+            if (watching && watched[k] != item.token) {
+                stale++;
+            }
             if (!valid_value(item.value, item.vlength, k)) {
                 total.errors++;
             }
@@ -444,7 +539,12 @@ int main(int argc, char **argv)
     struct stat st = {0};
     stat("/dev/shm/" MAPNAME, &st);
 
-    int ok = (total.errors == 0 && count == present && scan_errors == 0);
+    int ok = (total.errors == 0 && count == present && scan_errors == 0 &&
+              watch_errors == 0 && stale == 0);
+    if (watching) {
+        printf("watch rounds=%ld keys behind=%ld watch errors=%ld\n",
+            watch_rounds, stale, watch_errors);
+    }
     if (scanning) {
         printf("scans=%ld entries returned=%ld returned twice=%ld scan errors=%ld%s\n",
             scans, scanned, scan_dups, scan_errors,
