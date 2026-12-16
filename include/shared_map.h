@@ -24,7 +24,12 @@ typedef struct  sm_item
     size_t buf_size;            // size of buffer
     int vcount;                 // vector count
     sh_vec_s *vector;           // array of vectors
+    void *key;                  // shr_map_scan: pointer to key, in the buffer
+    size_t klength;             // shr_map_scan: length of key
 } sm_item_s;
+
+
+#define SM_SCAN_KEYS_ONLY   1   // shr_map_scan: return keys, types and lengths, not values
 
 
 typedef enum
@@ -176,6 +181,18 @@ extern sm_item_s shr_map_remove(
     shr_map_s *map,			    // pointer to map structure -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
     size_t klength,             // length of key -- greater than 0
+    void **buffer,              // address of buffer pointer -- not NULL
+    size_t *buff_size           // pointer to size of buffer -- not NULL
+);
+
+
+extern sm_item_s shr_map_scan(
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    uint64_t *cursor,           // scan position: 0 to start, 0 again when finished -- not NULL
+    uint8_t *prefix,            // only keys beginning with this, or NULL for all
+    size_t plength,             // length of prefix, 0 for all
+    long after_token,           // only entries whose token is greater, 0 for all
+    int flags,                  // 0 or SM_SCAN_KEYS_ONLY
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
 );

@@ -288,7 +288,8 @@ static void MurmurHash3_x64_128 ( const void * key, const int len,
     private functions
 
     The concurrency protocol below is the one modelled in spec/shared_map.qnt
-    (rules R1 to R6) and, for memory ordering, spec/shared_map_wm.qnt.
+    (rules R1 to R6, E1 to E3, S1 to S3) and, for memory ordering,
+    spec/shared_map_wm.qnt.
 
     R1  A slot is published only by a DWCAS on the bucket word (bitmap,
         version) that sets its bit and bumps the version.
@@ -305,6 +306,15 @@ static void MurmurHash3_x64_128 ( const void * key, const int len,
         done.  Any number of threads may help.
     R6  An operation that sees growth in progress first migrates the old
         bucket for its key.
+
+    A scan walks buckets with a cursor (see map_scan):
+
+    S1  Buckets are walked in cursor order; a bucket of the current table
+        is read only after its old bucket has been migrated (R6).
+    S2  The pair is copied, then the entry word re-read: it must be
+        unchanged.  A key outside the prefix is trusted only then (R4).
+    S3  An entry is returned only after the bucket word has been re-read
+        and found unchanged (R3).
 
     Memory ordering: every load of shared map state is an ordered load
     (ALOAD), and bulk reads of a pair block are bracketed by ORDER_READS().
@@ -372,7 +382,7 @@ typedef enum
 
 static sh_status_e migrate_bucket( shr_map_s *map, long tbl, long count, long b );
 static long *reach( shr_map_s *map, long slot, long count );
-static long *locate_bucket( shr_map_s *map, long hash );
+static long *locate_bucket( shr_map_s *map, long hash, long *count );
 static bool evict_oldest( shr_map_s *map, probe_s *pr );
 static bool evict_for_space( shr_map_s *map, long space, long *reclaimed );
 static void free_index( shr_map_s *map, long tbl );
@@ -1836,11 +1846,15 @@ static sh_status_e grow_index(
 
 /*
     locate_bucket -- returns the bucket for hash in the current table (R6)
+
+    The low bits of hash choose the bucket.  If count is not NULL, it is set
+    to the number of buckets of the table the bucket belongs to.
 */
 static long *locate_bucket(
 
     shr_map_s *map,     // pointer to map
-    long hash           // hash of key
+    long hash,          // hash of key
+    long *count_out     // bucket count of the table, or NULL
 
 )   {
 
@@ -1878,6 +1892,11 @@ static long *locate_bucket(
         }
 
         ct = reach( map, cur, TBL_SEGS + 1 );
+        if ( count_out != NULL ) {
+
+            *count_out = count;
+        }
+
         return ct == NULL ? NULL : bucket_at( map, ct, cur, hash & ( count - 1 ) );
     }
 }
@@ -2054,7 +2073,7 @@ static bool evict_for_space(
         // the hand is used as a hash, so a bucket still being moved to a
         // larger index is migrated first (R6)
         probe_s pr;
-        pr.bkt = locate_bucket( map, AFA( &hdr[ EVICT_HAND ], 1 ) );
+        pr.bkt = locate_bucket( map, AFA( &hdr[ EVICT_HAND ], 1 ), NULL );
         if ( pr.bkt == NULL ) {
 
             return false;
@@ -2198,7 +2217,7 @@ static sm_item_s map_store(
 
     while ( true ) {
 
-        long *bkt = locate_bucket( map, hash );
+        long *bkt = locate_bucket( map, hash, NULL );
         if ( bkt == NULL ) {
 
             return result;
@@ -2341,7 +2360,7 @@ static sm_item_s map_take(
 
     while ( true ) {
 
-        long *bkt = locate_bucket( map, hash );
+        long *bkt = locate_bucket( map, hash, NULL );
         if ( bkt == NULL ) {
 
             return result;
@@ -2423,7 +2442,7 @@ static sm_item_s map_lookup(
 
     while ( true ) {
 
-        long *bkt = locate_bucket( map, hash );
+        long *bkt = locate_bucket( map, hash, NULL );
         if ( bkt == NULL ) {
 
             return result;
@@ -2461,6 +2480,310 @@ static sm_item_s map_lookup(
         item.token = pr.seen.high;
         return item;
     }
+}
+
+
+/*
+    Scan cursor
+
+    A cursor is a position in reverse-bit order of a table of 2^SCAN_BITS
+    buckets, shifted left by CURSOR_SLOT_BITS, with the slot to read next in
+    the low bits.  The bucket of a position in a table of 2^t buckets is the
+    low t bits of the position reversed, which is how a hash chooses its
+    bucket.  When a table doubles, bucket b splits into b and b + 2^t, and
+    the positions of those two are adjacent, so the cursor stays valid as
+    the index grows: every bucket not yet reached is still ahead of it, and
+    one it has passed is never visited again.  A scan that resumes in the
+    middle of a bucket after growth reads the second half of that bucket
+    from its first slot, so it may return again an entry it already
+    returned.  The index never shrinks.
+*/
+enum shr_map_scan_constants
+{
+
+    SCAN_BITS = 48,             // log2 of the largest bucket count a cursor can address
+    CURSOR_SLOT_BITS = 5,       // bits of the slot, 20 slots and an end marker
+
+};
+
+
+// position of the cursor reversed: its bucket bits, lowest first
+static inline long scan_bucket_bits(
+
+    uint64_t pos        // cursor position
+
+)   {
+
+    uint64_t x = pos;
+    x = ( ( x >> 1 ) & 0x5555555555555555ULL ) | ( ( x & 0x5555555555555555ULL ) << 1 );
+    x = ( ( x >> 2 ) & 0x3333333333333333ULL ) | ( ( x & 0x3333333333333333ULL ) << 2 );
+    x = ( ( x >> 4 ) & 0x0f0f0f0f0f0f0f0fULL ) | ( ( x & 0x0f0f0f0f0f0f0f0fULL ) << 4 );
+    x = __builtin_bswap64( x );
+    return (long) ( x >> ( 64 - SCAN_BITS ) );
+}
+
+
+// first position past the bucket of pos in a table of count buckets
+static inline uint64_t scan_next(
+
+    uint64_t pos,       // cursor position
+    long count          // buckets in the table, a power of 2
+
+)   {
+
+    uint64_t block = 1ULL << ( SCAN_BITS - __builtin_ctzl( count ) );
+    return ( pos | ( block - 1 ) ) + 1;
+}
+
+
+typedef enum
+{
+    SE_OK,                  // item filled in, or item.status holds an error
+    SE_SKIP,                // key outside the prefix, confirmed
+    SE_CHANGED              // entry changed while reading, read the slot again
+} scan_entry_e;
+
+
+/*
+    scan_entry -- copies the probed entry for a scan, if its key has prefix
+
+    The pair may be freed and reused at any moment, so every answer, a
+    prefix that does not match included, is confirmed by re-reading the
+    entry word (S2).  The buffer is sized for value, vectors and key before
+    the value is copied, so the copy never moves it.
+*/
+static scan_entry_e scan_entry(
+
+    shr_map_s *map,         // pointer to map
+    probe_s *pr,            // entry, seen and pair set
+    uint8_t *prefix,        // prefix, or NULL
+    size_t plength,         // length of prefix
+    int flags,              // SM_SCAN_KEYS_ONLY or 0
+    sm_item_s *item,        // item to fill
+    void **buffer,          // address of buffer pointer
+    size_t *buff_size       // pointer to size of buffer
+
+)   {
+
+    long *pp = reach( map, pr->pair, DATA_HDR );
+    if ( pp == NULL ) {
+
+        return SE_CHANGED;
+    }
+
+    long total = ALOAD( &pp[ TOTAL_SLOTS ] );
+    long type_vec = ALOAD( &pp[ TYPE_VEC ] );
+    long dlen = ALOAD( &pp[ DATA_LENGTH ] );
+    long klen = ALOAD( &pp[ KEY_LENGTH ] );
+
+    if ( !same_entry( pr ) ) {
+
+        return SE_CHANGED;
+    }
+
+    // header is genuine
+    long kend = DATA_HDR + calc_data_slots( klen );
+    int vcount = (int) ( type_vec & 0xffffffffL );
+    if ( klen < 1 || kend + calc_data_slots( dlen ) > total || vcount < 1 ) {
+
+        return SE_CHANGED;
+    }
+
+    if ( (long) plength > klen ) {
+
+        return SE_SKIP;
+    }
+
+    pp = reach( map, pr->pair, total );
+    if ( pp == NULL ) {
+
+        return SE_CHANGED;
+    }
+
+    if ( plength > 0 ) {
+
+        ORDER_READS();
+        int diff = memcmp( prefix, &pp[ DATA_HDR ], plength );
+        ORDER_READS();
+
+        if ( !same_entry( pr ) ) {
+
+            return SE_CHANGED;
+        }
+
+        if ( diff != 0 ) {
+
+            return SE_SKIP;
+        }
+    }
+
+    size_t koff = 0;
+    if ( !( flags & SM_SCAN_KEYS_ONLY ) ) {
+
+        koff = ( (size_t) calc_data_slots( dlen ) << SZ_SHIFT ) + vcount * sizeof(sh_vec_s);
+    }
+
+    if ( resize_buffer( buffer, buff_size, koff + klen ) != SH_OK ) {
+
+        item->status = SH_ERR_NOMEM;
+        return SE_OK;
+    }
+
+    if ( flags & SM_SCAN_KEYS_ONLY ) {
+
+        item->type = (sh_type_e) ( type_vec >> 32 );
+        item->vcount = vcount;
+        item->vlength = dlen;
+        item->buffer = *buffer;
+        item->buf_size = *buff_size;
+
+    } else {
+
+        // the buffer is large enough already, so this does not move it
+        fetch_s what = { .mode = FETCH_VALUE };
+        if ( fetch_pair( map, pr, &what, item, buffer, buff_size ) == FT_CHANGED ) {
+
+            return SE_CHANGED;
+        }
+
+        if ( item->status != SH_OK ) {
+
+            return SE_OK;
+        }
+    }
+
+    ORDER_READS();
+    memcpy( (uint8_t*) *buffer + koff, &pp[ DATA_HDR ], klen );
+    ORDER_READS();
+
+    if ( !same_entry( pr ) ) {
+
+        return SE_CHANGED;
+    }
+
+    item->key = (uint8_t*) *buffer + koff;
+    item->klength = klen;
+    return SE_OK;
+}
+
+
+/*
+    map_scan -- returns the next entry at or after the cursor
+
+    An entry is returned with the cursor moved past it.  A key present for
+    the whole of a scan is returned at least once; a key added or removed
+    during it may or may not be; a key may be returned twice if the index
+    grows during the scan.  The token alone identifies an entry's state, as
+    tokens are never reused, so entries are filtered by token without
+    reading their pairs.
+*/
+static sm_item_s map_scan(
+
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    uint64_t *cursor,           // scan position -- not NULL
+    uint8_t *prefix,            // prefix, or NULL
+    size_t plength,             // length of prefix
+    long after_token,           // only tokens greater than this
+    int flags,                  // SM_SCAN_KEYS_ONLY or 0
+    void **buffer,              // address of buffer pointer -- not NULL
+    size_t *buff_size           // pointer to size of buffer -- not NULL
+
+)   {
+
+    uint64_t pos = *cursor >> CURSOR_SLOT_BITS;
+    int slot = (int) ( *cursor & ( ( 1 << CURSOR_SLOT_BITS ) - 1 ) );
+
+    while ( pos < ( 1ULL << SCAN_BITS ) ) {
+
+        long count = 0;
+        probe_s pr = { .index = -1 };
+        pr.bkt = locate_bucket( map, scan_bucket_bits( pos ), &count );    // S1
+        if ( pr.bkt == NULL ) {
+
+            return (sm_item_s) { .status = SH_ERR_NOMEM };
+        }
+
+        bool relocate = false;
+        pr.word.low = ALOAD( &pr.bkt[ BITMAP ] );
+        pr.word.high = ALOAD( &pr.bkt[ BTMP_CNTR ] );
+        if ( pr.word.low & BKT_FROZEN ) {
+
+            continue;       // growth: locate the bucket again, same position
+        }
+
+        for ( ; slot < BUCKET_COUNT; slot++ ) {
+
+            if ( !( pr.word.low & ( 1L << slot ) ) ) {
+
+                continue;
+            }
+
+            long *ent = &pr.bkt[ PAIR_IDX + ( slot * PAIR_IDX_SZ ) ];
+            long lo = ALOAD( &ent[ 0 ] );
+            if ( lo & ENT_FROZEN ) {
+
+                relocate = true;
+                break;
+            }
+
+            if ( lo == 0 || ( lo & ENT_DEAD ) ) {
+
+                continue;
+            }
+
+            long hi = ALOAD( &ent[ 1 ] );
+            if ( hi <= after_token ) {
+
+                continue;
+            }
+
+            pr.ent = ent;
+            pr.seen.low = lo;
+            pr.seen.high = hi;
+            pr.pair = lo & ENT_SLOT_MASK;
+
+            sm_item_s item = { .status = SH_OK };
+            scan_entry_e got = scan_entry( map, &pr, prefix, plength, flags, &item,
+                                           buffer, buff_size );
+            if ( got == SE_CHANGED ) {
+
+                slot--;     // read the slot again
+                continue;
+            }
+
+            if ( got == SE_SKIP ) {
+
+                continue;
+            }
+
+            if ( item.status != SH_OK ) {
+
+                return item;
+            }
+
+            if ( !same_word( &pr ) ) {      // S3
+
+                // the bucket changed: read its word again, from this slot
+                relocate = true;
+                break;
+            }
+
+            item.token = hi;
+            *cursor = ( pos << CURSOR_SLOT_BITS ) | (uint64_t) ( slot + 1 );
+            return item;
+        }
+
+        if ( relocate ) {
+
+            continue;
+        }
+
+        pos = scan_next( pos, count );
+        slot = 0;
+    }
+
+    *cursor = 0;
+    return (sm_item_s) { .status = SH_ERR_EMPTY };
 }
 
 
@@ -3041,6 +3364,76 @@ extern sm_item_s shr_map_get(
     guard_map_memory( map );
 
     sm_item_s result = hash_find( map, key, klength, buffer, buff_size );
+
+    unguard_map_memory( map );
+    return result;
+}
+
+
+/*
+    shr_map_scan -- returns the next entry of a scan of the map
+
+    Set *cursor to 0 to start a scan, and pass it back unchanged on each
+    call.  Each call returns one entry, with its key and value in the buffer
+    as for shr_map_get (item.key and item.klength give the key), and moves
+    the cursor past it.  When no entry is left the call returns SH_ERR_EMPTY
+    and sets *cursor to 0.
+
+    Only keys that begin with prefix are returned, if plength is not 0, and
+    only entries whose token is greater than after_token.  With flags
+    SM_SCAN_KEYS_ONLY the value is not copied: item.value and item.vector
+    are NULL, and item.type, item.vcount and item.vlength describe it.
+
+    The scan does not hold the map between calls.  A key present for the
+    whole of a scan is returned at least once, with a value it had during
+    the scan; a key added or removed during the scan may or may not be
+    returned; and if the index grows during the scan, a key may be returned
+    more than once.  Keys are returned in no useful order.
+
+    returns sm_item_s, where status is:
+
+    SH_OK           an entry is returned
+    SH_ERR_EMPTY    the scan is finished, *cursor is 0
+    SH_ERR_ARG      invalid argument
+    SH_ERR_NOMEM    not enough memory for the buffer or to reach the index;
+                    *cursor is unchanged, and the call may be repeated
+*/
+extern sm_item_s shr_map_scan(
+
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    uint64_t *cursor,           // scan position -- not NULL
+    uint8_t *prefix,            // only keys beginning with this, or NULL for all
+    size_t plength,             // length of prefix, 0 for all
+    long after_token,           // only entries whose token is greater, 0 for all
+    int flags,                  // 0 or SM_SCAN_KEYS_ONLY
+    void **buffer,              // address of buffer pointer -- not NULL
+    size_t *buff_size           // pointer to size of buffer -- not NULL
+
+)   {
+
+    if ( map == NULL ||
+         cursor == NULL ||
+         ( prefix == NULL && plength != 0 ) ||
+         ( flags & ~SM_SCAN_KEYS_ONLY ) != 0 ||
+         ( *cursor & ( ( 1 << CURSOR_SLOT_BITS ) - 1 ) ) > BUCKET_COUNT ||
+         ( *cursor >> ( SCAN_BITS + CURSOR_SLOT_BITS ) ) != 0 ||
+         buffer == NULL ||
+         buff_size == NULL ||
+         ( *buffer != NULL && *buff_size == 0 ) ) {
+
+        return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
+
+        *cursor = 0;
+        return (sm_item_s) { .status = SH_ERR_EMPTY };
+    }
+
+    guard_map_memory( map );
+
+    sm_item_s result = map_scan( map, cursor, prefix, plength, after_token, flags,
+                                 buffer, buff_size );
 
     unguard_map_memory( map );
     return result;

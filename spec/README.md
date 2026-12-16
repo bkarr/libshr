@@ -547,6 +547,58 @@ The witness `neverEvicted` is violated in every eviction configuration.
 Not modelled: the choice among candidates by size class, the sample size and
 scan limit, splitting the evicted block, and the decision whether to grow.
 
+### Scan
+
+A `scan` operation walks the whole map with a cursor, as `shr_map_scan`
+does. The cursor is a position in reverse-bit order of the largest table:
+its bucket in a table of 2^t buckets is the low t bits of the position
+reversed. A bucket of the table, and the two buckets it splits into when
+the table doubles, are adjacent in that order, so the cursor stays valid as
+the index grows, and a scan that resumes mid-bucket after growth re-reads at
+most the earlier slots of the second half. The index never shrinks, so
+plain bucket order would also be correct, but it would return again every
+key of every bucket already passed that moves to the upper half.
+
+- S1: walk buckets in cursor order; read a bucket of the current table only
+  after its old bucket has been migrated (R6).
+- S2: copy the pair, then re-read the slot, which must still hold the same
+  entry; a key outside the filter is trusted only then (R4b).
+- S3: re-read the bucket word before returning an entry (R3).
+
+The filter (`key` of the scan operation; it returns keys `>=` it) stands for
+a key prefix. Two ghosts check the scan: when it ends, every key that was
+present throughout it must have been returned (`scan missed a key present
+throughout`), and each value returned must be one its key had at some moment
+of the scan. Duplicates are allowed. All of these hold, checked
+exhaustively:
+
+| module                | setup                                                       | states |
+|-----------------------|-------------------------------------------------------------|--------|
+| `map_scan_grow`       | a scan across growth, while a moved key is replaced          | 30k    |
+| `map_scan_grow_twice` | a scan across two growths, one slot per bucket               | 71k    |
+| `map_scan_churn`      | remove + add of one key and a replace of another             | 87k    |
+| `map_scan_claim`      | a slot emptied and claimed, not yet published, while read   | 13k    |
+| `map_scan_reuse`      | filtered: the wanted key's pair is replaced, freed and reused for a key outside the filter | 2k |
+| `map_scan_dup`        | a returned key moves past the cursor when the index grows    | 21k    |
+
+Each rule removed fails `safety`:
+
+| module                       | rule removed                       | failure |
+|------------------------------|------------------------------------|---------|
+| `map_scan_no_validate`       | S2 re-read the slot after the copy | key present throughout missed |
+| `map_scan_no_mismatch_check` | R4b for the filter                 | key present throughout missed |
+| `map_scan_no_word_check`     | S3 (R3) re-read the bucket word    | value the key never had (an unpublished claim) |
+| `map_scan_no_help`           | S1 (R6) migrate the old bucket first | key present throughout missed |
+
+Witnesses: `neverScanned` and `neverScanGrew` are violated in
+`map_scan_grow` and `map_scan_grow_twice` (scans finish, and finish in a
+larger table than they began in); `neverScanDup` is violated only in
+`map_scan_dup`.
+
+Not modelled: the token filter (it reads only the entry word, which S2
+confirms), call boundaries between entries (the cursor carries the whole
+state), and the release of retired indexes between calls.
+
 ## Splitting allocator
 
 `split_alloc.qnt` models the allocation path the map uses

@@ -2569,6 +2569,170 @@ static void test_fail_when_full( void ) {
 }
 
 
+// scans the whole map from a fresh cursor; marks seen[i] for key "scan-<i>"
+static long scan_all( shr_map_s *map, uint8_t *prefix, size_t plen, long after,
+                      int flags, int *seen, int n, long *max_token ) {
+
+    uint64_t cursor = 0;
+    void *buffer = NULL;
+    size_t buff_size = 0;
+    long returned = 0;
+
+    while ( true ) {
+
+        sm_item_s item = shr_map_scan( map, &cursor, prefix, plen, after, flags,
+                                       &buffer, &buff_size );
+        if ( item.status == SH_ERR_EMPTY ) {
+
+            assert( cursor == 0 );
+            break;
+        }
+
+        assert( item.status == SH_OK );
+        assert( item.key != NULL && item.klength > 5 );
+        assert( memcmp( item.key, "scan-", 5 ) == 0 );
+        char kbuf[ 32 ] = {0};
+        memcpy( kbuf, item.key, item.klength );
+        int k = atoi( kbuf + 5 );
+        assert( k >= 0 && k < n );
+        seen[ k ]++;
+        returned++;
+        assert( item.token > after );
+        if ( max_token != NULL && item.token > *max_token ) {
+
+            *max_token = item.token;
+        }
+
+        char vbuf[ 64 ];
+        snprintf( vbuf, sizeof(vbuf), "value of scan-%d", k );
+        assert( item.vlength >= strlen( vbuf ) );
+        if ( flags & SM_SCAN_KEYS_ONLY ) {
+
+            assert( item.value == NULL );
+
+        } else {
+
+            assert( memcmp( item.value, vbuf, strlen( vbuf ) ) == 0 );
+            assert( item.vcount == 1 && item.vector[ 0 ].base == item.value );
+        }
+    }
+
+    free( buffer );
+    return returned;
+}
+
+
+static void put_scan_key( shr_map_s *map, int k, char *suffix ) {
+
+    char key[ 32 ];
+    char value[ 64 ];
+    void *buffer = NULL;
+    size_t buff_size = 0;
+
+    snprintf( key, sizeof(key), "scan-%d", k );
+    snprintf( value, sizeof(value), "value of scan-%d%s", k, suffix );
+    sm_item_s item = shr_map_put( map, (uint8_t*) key, strlen( key ), value, strlen( value ),
+                                  &buffer, &buff_size );
+    assert( item.status == SH_OK );
+    free( buffer );
+}
+
+
+static void test_scan( void ) {
+
+    enum { N = 500, MORE = 400 };
+    static int seen[ N + MORE ];
+    shr_map_s *map = NULL;
+    uint64_t cursor = 0;
+    void *buffer = NULL;
+    size_t buff_size = 0;
+
+    assert( shr_map_create( &map, "testscan", 0 ) == SH_OK );
+
+    // arguments, and an empty map
+    assert( shr_map_scan( NULL, &cursor, NULL, 0, 0, 0, &buffer, &buff_size ).status == SH_ERR_ARG );
+    assert( shr_map_scan( map, NULL, NULL, 0, 0, 0, &buffer, &buff_size ).status == SH_ERR_ARG );
+    assert( shr_map_scan( map, &cursor, NULL, 3, 0, 0, &buffer, &buff_size ).status == SH_ERR_ARG );
+    assert( shr_map_scan( map, &cursor, NULL, 0, 0, 2, &buffer, &buff_size ).status == SH_ERR_ARG );
+    cursor = 21;
+    assert( shr_map_scan( map, &cursor, NULL, 0, 0, 0, &buffer, &buff_size ).status == SH_ERR_ARG );
+    cursor = 0;
+    assert( shr_map_scan( map, &cursor, NULL, 0, 0, 0, &buffer, &buff_size ).status == SH_ERR_EMPTY );
+    assert( cursor == 0 );
+
+    // enough keys that the index grows several times
+    for ( int k = 0; k < N; k++ ) {
+
+        put_scan_key( map, k, "" );
+    }
+
+    // every key once: nothing changes during the scan
+    memset( seen, 0, sizeof(seen) );
+    long max_token = 0;
+    assert( scan_all( map, NULL, 0, 0, 0, seen, N, &max_token ) == N );
+    for ( int k = 0; k < N; k++ ) {
+
+        assert( seen[ k ] == 1 );
+    }
+
+    // keys only
+    memset( seen, 0, sizeof(seen) );
+    assert( scan_all( map, NULL, 0, 0, SM_SCAN_KEYS_ONLY, seen, N, NULL ) == N );
+
+    // prefix: scan-1, scan-1x, scan-1xx
+    memset( seen, 0, sizeof(seen) );
+    long want = 0;
+    for ( int k = 0; k < N; k++ ) {
+
+        char key[ 32 ];
+        snprintf( key, sizeof(key), "scan-%d", k );
+        want += ( strncmp( key, "scan-1", 6 ) == 0 );
+    }
+    assert( scan_all( map, (uint8_t*) "scan-1", 6, 0, 0, seen, N, NULL ) == want );
+    assert( scan_all( map, (uint8_t*) "nothing", 7, 0, 0, seen, N, NULL ) == 0 );
+    assert( scan_all( map, (uint8_t*) "scan-123", 8, 0, 0, seen, N, NULL ) == 1 );
+
+    // after a token: only what was written since
+    put_scan_key( map, 7, " again" );
+    put_scan_key( map, 77, " again" );
+    memset( seen, 0, sizeof(seen) );
+    assert( scan_all( map, NULL, 0, max_token, SM_SCAN_KEYS_ONLY, seen, N, NULL ) == 2 );
+    assert( seen[ 7 ] == 1 && seen[ 77 ] == 1 );
+
+    // the index grows between calls: every key present throughout is found
+    memset( seen, 0, sizeof(seen) );
+    cursor = 0;
+    int added = 0;
+    while ( true ) {
+
+        sm_item_s item = shr_map_scan( map, &cursor, NULL, 0, 0, SM_SCAN_KEYS_ONLY,
+                                       &buffer, &buff_size );
+        if ( item.status == SH_ERR_EMPTY ) {
+
+            break;
+        }
+
+        assert( item.status == SH_OK );
+        char kbuf[ 32 ] = {0};
+        memcpy( kbuf, item.key, item.klength );
+        seen[ atoi( kbuf + 5 ) ]++;
+        for ( int j = 0; j < 4 && added < MORE; j++, added++ ) {
+
+            put_scan_key( map, N + added, "" );
+        }
+    }
+
+    assert( added == MORE );
+    for ( int k = 0; k < N; k++ ) {
+
+        assert( seen[ k ] >= 1 );
+    }
+
+    free( buffer );
+    assert( shr_map_destroy( &map ) == SH_OK );
+}
+
+
 int main( void ) {
 
     /*
@@ -2605,6 +2769,7 @@ int main( void ) {
     status = shr_map_destroy( &map );
     assert( status == SH_OK );
     test_fail_when_full();
+    test_scan();
 
     return 0;
 }

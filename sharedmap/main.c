@@ -38,7 +38,7 @@ THE SOFTWARE.
 #include <sys/types.h>
 #include <unistd.h>
 
-#define PERMIT "fhvx"
+#define PERMIT "fhkvx"
 #define HEX_LINE_LEN 16
 #define HEX_HDR_SPAN 256
 #define SHR_OBJ_DIR "/dev/shm/"
@@ -51,6 +51,7 @@ typedef struct modifiers {
     bool      fail;
     bool      help;
     bool      hex;
+    bool      keys;
     bool      verbose;
 } modifiers_s;
 
@@ -74,7 +75,8 @@ char *cmd_str[] = {
     "delete",
     "attr",
     "select",
-    "load"
+    "load",
+    "dump"
 };
 
 typedef enum cmd_codes {
@@ -91,6 +93,7 @@ typedef enum cmd_codes {
     ATTR,
     SELECT,
     LOAD,
+    DUMP,
     CODE_MAX
 } cmd_code_e;
 
@@ -245,6 +248,24 @@ void sharedmap_help_load()
 }
 
 
+void sharedmap_help_dump()
+{
+    printf("sharedmap [modifiers] dump <name> [<prefix>]\n");
+    printf("\n  --prints every key and value of a map, or those whose key begins\n");
+    printf("  with prefix, one per line: the key, a tab, then the value, which is\n");
+    printf("  the format load reads.  The fields of a vector value are separated\n");
+    printf("  by tabs.  Keys come in no useful order.  A map that changes during\n");
+    printf("  the dump may have a key printed twice, and keys added or removed\n");
+    printf("  meanwhile may or may not appear.\n");
+    printf("\n   modifiers\t\t effects\n");
+    printf("  -----------\t\t---------\n");
+    printf("  -h\t\t\tprints help for the specified command\n");
+    printf("  -k\t\t\tprints keys only\n");
+    printf("  -v\t\t\tprints token, type and length before each key\n");
+    printf("  -x\t\t\tprints each value as a hex dump after its key\n");
+}
+
+
 void sharedmap_help(int argc, char *argv[], int index)
 {
     printf("sharedmap [modifiers] <cmd>\n");
@@ -255,6 +276,7 @@ void sharedmap_help(int argc, char *argv[], int index)
     printf("  create\t\tcreate map\n");
     printf("  delete\t\tremove key if value is unchanged since token\n");
     printf("  destroy\t\tdestroy map\n");
+    printf("  dump\t\t\tprint every key and value, or those under a key prefix\n");
     printf("  get\t\t\tprint value of key\n");
     printf("  help\t\t\tprint list of commands\n");
     printf("  list\t\t\tlist of maps\n");
@@ -339,6 +361,9 @@ modifiers_s parse_modifiers(
             break;
         case 'h' :
             result.help = true;
+            break;
+        case 'k' :
+            result.keys = true;
             break;
         case 'v' :
             result.verbose = true;
@@ -1090,6 +1115,72 @@ void sharedmap_load(int argc, char *argv[], int index)
 }
 
 
+void sharedmap_dump(int argc, char *argv[], int index)
+{
+    if ((argc - index + 1) < 3 || (argc - index + 1) > 4) {
+        sharedmap_help_dump();
+        return;
+    }
+
+    modifiers_s param = parse_modifiers(argc, argv, index, "hkvx");
+    if (param.help) {
+        sharedmap_help_dump();
+        return;
+    }
+
+    shr_map_s *map = open_map(argv[index + 1]);
+    if (map == NULL) {
+        return;
+    }
+
+    char *prefix = ((argc - index + 1) == 4) ? argv[index + 2] : NULL;
+    size_t plen = prefix ? strlen(prefix) : 0;
+    void *buffer = NULL;
+    size_t size = 0;
+    uint64_t cursor = 0;
+    long count = 0;
+
+    while (true) {
+        sm_item_s item = shr_map_scan(map, &cursor, (uint8_t*)prefix, plen, 0,
+                                      param.keys ? SM_SCAN_KEYS_ONLY : 0, &buffer, &size);
+        if (item.status == SH_ERR_EMPTY) {
+            break;
+        }
+        if (!report_status(item.status, "dump")) {
+            break;
+        }
+        count++;
+        if (param.verbose) {
+            printf("%ld\t%s\t%zu\t", item.token, type_name(item.type), item.vlength);
+        }
+        fwrite(item.key, 1, item.klength, stdout);
+        if (param.keys) {
+            putchar('\n');
+        } else if (param.hex) {
+            putchar('\n');
+            hex_format(item.value, item.vlength);
+        } else if (item.vcount > 1 && item.vector != NULL) {
+            for (int i = 0; i < item.vcount; i++) {
+                putchar('\t');
+                fwrite(item.vector[i].base, 1, item.vector[i].len, stdout);
+            }
+            putchar('\n');
+        } else {
+            putchar('\t');
+            fwrite(item.value, 1, item.vlength, stdout);
+            putchar('\n');
+        }
+    }
+
+    if (param.verbose) {
+        printf("entries: %ld\n", count);
+    }
+
+    free(buffer);
+    shr_map_close(&map);
+}
+
+
 cmd_f cmds[] = {
     sharedmap_help,
     sharedmap_create,
@@ -1103,7 +1194,8 @@ cmd_f cmds[] = {
     sharedmap_delete,
     sharedmap_attr,
     sharedmap_select,
-    sharedmap_load
+    sharedmap_load,
+    sharedmap_dump
 };
 
 

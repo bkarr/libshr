@@ -56,6 +56,7 @@ THE SOFTWARE.
 #define MAPNAME "shrmap_harness"
 #define MAX_VALUE 512
 #define MIN_VALUE 16
+#define STABLE 10       // with -s, every tenth key is added first and never removed
 
 #define timespecsub(a, b, result)                           \
   do {                                                      \
@@ -79,6 +80,12 @@ static long key_count;
 static long iterations;
 static size_t max_size;
 static bool fail_full;          // the map refuses at its limit rather than evicting
+static bool scanning;           // a scanner thread runs alongside the workers
+static volatile int workers_done;
+static long scans;              // full scans the scanner finished
+static long scanned;            // entries it was returned
+static long scan_dups;          // entries returned more than once in one scan
+static long scan_errors;        // wrong keys or values, or stable keys missed
 static pthread_barrier_t start_line;
 static tally_s *tallies;
 
@@ -193,7 +200,7 @@ static void *worker(void *arg)
                 tally->errors++;
             }
 
-        } else if (op < 7) {
+        } else if (op < 7 && !(scanning && k % STABLE == 0)) {
 
             item = shr_map_remove(map, (uint8_t*)key, klen, &buffer, &size);
             if (item.status == SH_OK) {
@@ -224,11 +231,81 @@ static void *worker(void *arg)
 }
 
 
+// scans the map again and again until the workers finish; every value must
+// belong to its key, and, unless the map evicts, every stable key must be found
+static void *scanner(void *arg)
+{
+    (void)arg;
+    shr_map_s *map = NULL;
+    void *buffer = NULL;
+    size_t size = 0;
+    int *seen = calloc(key_count, sizeof(int));
+    bool stable_checked = (max_size == 0 || fail_full);
+
+    if (seen == NULL || shr_map_open(&map, MAPNAME) != SH_OK) {
+        fprintf(stderr, "scanner: unable to open map\n");
+        scan_errors++;
+        pthread_barrier_wait(&start_line);
+        return NULL;
+    }
+
+    pthread_barrier_wait(&start_line);
+
+    while (!__atomic_load_n(&workers_done, __ATOMIC_ACQUIRE) || scans == 0) {
+        memset(seen, 0, key_count * sizeof(int));
+        uint64_t cursor = 0;
+        while (true) {
+            sm_item_s item = shr_map_scan(map, &cursor, NULL, 0, 0, 0, &buffer, &size);
+            if (item.status == SH_ERR_EMPTY) {
+                break;
+            }
+            if (item.status != SH_OK) {
+                scan_errors++;
+                break;
+            }
+            char key[32] = {0};
+            long k = -1;
+            if (item.klength < sizeof(key)) {
+                memcpy(key, item.key, item.klength);
+                k = (strncmp(key, "key-", 4) == 0) ? atol(key + 4) : -1;
+            }
+            if (k < 0 || k >= key_count || !valid_value(item.value, item.vlength, k)) {
+                scan_errors++;
+                continue;
+            }
+            scanned++;
+            if (seen[k]++) {
+                scan_dups++;
+            }
+        }
+        if (cursor != 0) {
+            continue;
+        }
+        if (stable_checked) {
+            for (long k = 0; k < key_count; k += STABLE) {
+                if (!seen[k]) {
+                    scan_errors++;
+                }
+            }
+        }
+        scans++;
+    }
+
+    free(seen);
+    free(buffer);
+    shr_map_close(&map);
+    return NULL;
+}
+
+
 static void usage(char *name)
 {
-    printf("%s [-f] <threads> <keys> <iterations per thread> [<max size>]\n\n", name);
+    printf("%s [-f] [-s] <threads> <keys> <iterations per thread> [<max size>]\n\n", name);
     printf("  -f            with a max size, refuse adds and puts at the limit\n");
     printf("                instead of evicting, so inserts less removes is checked\n");
+    printf("  -s            add every tenth key first and never remove it, and run\n");
+    printf("                a thread that scans the map repeatedly; each scan must\n");
+    printf("                find all of those keys (unless the map evicts)\n");
     printf("  <threads>     threads working on the map at once\n");
     printf("  <keys>        distinct keys shared by all the threads\n");
     printf("  <iterations>  calls made by each thread\n");
@@ -240,8 +317,15 @@ static void usage(char *name)
 int main(int argc, char **argv)
 {
     char *name = argv[0];
-    if (argc > 1 && strcmp(argv[1], "-f") == 0) {
-        fail_full = true;
+    while (argc > 1 && argv[1][0] == '-') {
+        if (strcmp(argv[1], "-f") == 0) {
+            fail_full = true;
+        } else if (strcmp(argv[1], "-s") == 0) {
+            scanning = true;
+        } else {
+            usage(name);
+            return 1;
+        }
         argc--;
         argv++;
     }
@@ -271,10 +355,31 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    long preloaded = 0;
+    if (scanning) {
+        void *pbuf = NULL;
+        size_t psize = 0;
+        char key[32];
+        char value[MAX_VALUE + 1];
+        for (long k = 0; k < key_count; k += STABLE) {
+            int klen = snprintf(key, sizeof(key), "key-%ld", k);
+            make_value(value, k, MIN_VALUE, 0);
+            if (shr_map_add(map, (uint8_t*)key, klen, value, MIN_VALUE, &pbuf, &psize).status
+                    != SH_OK) {
+                fprintf(stderr, "%s: unable to add stable keys\n", name);
+                shr_map_destroy(&map);
+                return 1;
+            }
+            preloaded++;
+        }
+        free(pbuf);
+    }
+
+    pthread_t scan_thread;
     pthread_t *threads = calloc(thread_count, sizeof(pthread_t));
     tallies = calloc(thread_count, sizeof(tally_s));
     if (threads == NULL || tallies == NULL ||
-        pthread_barrier_init(&start_line, NULL, thread_count + 1) != 0) {
+        pthread_barrier_init(&start_line, NULL, thread_count + 1 + scanning) != 0) {
         fprintf(stderr, "%s: unable to set up threads\n", name);
         shr_map_destroy(&map);
         return 1;
@@ -288,6 +393,12 @@ int main(int argc, char **argv)
         }
     }
 
+    if (scanning && pthread_create(&scan_thread, NULL, scanner, NULL) != 0) {
+        fprintf(stderr, "%s: unable to start scanner\n", name);
+        shr_map_destroy(&map);
+        return 1;
+    }
+
     struct timespec start;
     struct timespec end;
     struct timespec diff;
@@ -298,6 +409,10 @@ int main(int argc, char **argv)
         pthread_join(threads[i], NULL);
     }
     clock_gettime(CLOCK_REALTIME, &end);
+    if (scanning) {
+        __atomic_store_n(&workers_done, 1, __ATOMIC_RELEASE);
+        pthread_join(scan_thread, NULL);
+    }
 
     tally_s total = {0};
     for (long i = 0; i < thread_count; i++) {
@@ -325,11 +440,16 @@ int main(int argc, char **argv)
     free(buffer);
 
     long count = shr_map_count(map);
-    long expected = total.inserts - total.removes;
+    long expected = preloaded + total.inserts - total.removes;
     struct stat st = {0};
     stat("/dev/shm/" MAPNAME, &st);
 
-    int ok = (total.errors == 0 && count == present);
+    int ok = (total.errors == 0 && count == present && scan_errors == 0);
+    if (scanning) {
+        printf("scans=%ld entries returned=%ld returned twice=%ld scan errors=%ld%s\n",
+            scans, scanned, scan_dups, scan_errors,
+            (max_size == 0 || fail_full) ? "" : " (stable keys not checked: the map evicts)");
+    }
     if (max_size == 0 || fail_full) {
         ok = ok && (expected == present);
         if (max_size) {

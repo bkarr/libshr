@@ -44,7 +44,7 @@ The build system creates:
 - `lib/libshr.so` - shared library
 - `sharedq/sharedq` - command-line queue management utility
 - `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness for the queue
-- `sharedmap/sharedmap` - command-line map utility (create, with `-f` for fail-when-full; destroy, list, add, put, get, remove, update, delete, attr, select, load)
+- `sharedmap/sharedmap` - command-line map utility (create, with `-f` for fail-when-full; destroy, list, add, put, get, remove, update, delete, attr, select, load, dump, whose output `load` reads back)
 - `shrmap_harness/shrmap_harness` - multi-threaded stress test harness for the map
 
 ## Testing
@@ -82,8 +82,9 @@ cd shrmap_harness
 ./shrmap_harness 8 2000 200000            # unlimited map
 ./shrmap_harness 8 20000 200000 4194304   # 4 MB limit, exercises eviction
 ./shrmap_harness -f 8 20000 200000 4194304   # 4 MB limit, refuses when full
+./shrmap_harness -s 8 20000 200000        # plus a thread that scans repeatedly
 ```
-Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict, but kept with `-f`, which creates the map with `SM_FAIL_WHEN_FULL`). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure.
+Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict, but kept with `-f`, which creates the map with `SM_FAIL_WHEN_FULL`). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure. With `-s`, every tenth key is added first and never removed, and a scanner thread runs full scans until the workers finish; each scan must return all of those keys (not checked when the map evicts) and only valid values.
 
 ## Architecture
 
@@ -98,7 +99,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 
 **shared_map** (`src/shared_map.c`, `include/shared_map.h`)
 - Hash map with arbitrary-sized keys and values, vector values with per-field types, and an optional size limit with eviction, or with refusal (`shr_map_create_mode` with `SM_FAIL_WHEN_FULL`)
-- Operations: `add` (fail if present), `put` (insert or replace), `update` / `delete` (conditional on a state token), `remove`, `get`, `get_select` (part of one field), `get_attr` (field types and lengths), each with a vector form where it applies
+- Operations: `add` (fail if present), `put` (insert or replace), `update` / `delete` (conditional on a state token), `remove`, `get`, `scan` (one entry per call with a cursor, optionally by key prefix, by token, or keys only; returns the key in `item.key` / `item.klength`), `get_select` (part of one field), `get_attr` (field types and lengths), each with a vector form where it applies
 - Every value returned is a copy in the caller's buffer; there is no zero-copy access (see below for why)
 - All of the above are lock-free. A get writes to shared memory only to raise and lower the count of calls in progress (and, when that count shows it is alone, to free retired indexes)
 
@@ -130,6 +131,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Publish a slot only by a DWCAS on the bucket word; the entry word decides an entry's value and its death (replace is one DWCAS; remove marks dead, clears the bit, empties the slot)
 - Readers copy, then validate that the entry word is unchanged; a key *mismatch* is also trusted only if the entry word is unchanged. Pairs are freed immediately, with no reader counts. This is why a pointer into a pair cannot be handed to a caller
 - A hit or a miss is acted on only after re-reading the bucket word
+- Scan (rules S1-S3): the cursor is a bucket position in reverse-bit order with the slot in its low 5 bits, so it stays valid as the index doubles (bucket b splits into adjacent positions b and b+n, and an entry keeps its slot number). Each entry is validated like a get, filtered by token from the entry word alone (tokens are never reused), and returned only after the bucket word is re-read. Each call is a short guarded call; nothing is held between calls. A key present throughout is returned at least once; duplicates are possible across growth or a remove and re-add
 - Growth doubles the index: freeze the old bucket word, freeze each entry, copy old slot i to slot i of its destination bucket, mark the bucket done. Any thread may help, and an operation that sees growth first migrates the old bucket for its key
 - Retired indexes go on a deferred list and are freed when a call that is ending finds itself the only call in progress. A process that dies inside a call leaves that count raised, and retired indexes are then never freed
 - Eviction (size-limited maps only): scan buckets from a shared hand, prefer entries of the request's size class or the two above, evict the lowest token (least recently written) of a small sample, and give its block straight to the evicting thread. A full bucket that cannot grow evicts its own lowest token. A map without a limit, or one created with `SM_FAIL_WHEN_FULL`, returns `SH_ERR_NOMEM` instead (the model's `EVICT = false`); a fail-when-full map grows its index whenever a bucket is full, without the `growth_pays` test

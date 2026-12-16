@@ -55,6 +55,16 @@
 //       thread's claim that is not yet published, and taking its pair
 //       would give one pair to two owners.
 //
+//   Scan (shr_map_scan).  The cursor is a position in reverse-bit order of
+//   the largest table; its bucket in a table is the low bits of the
+//   position reversed, so it stays valid as the index doubles.
+//
+//   S1  Walk buckets in cursor order; read a bucket of the current table
+//       only after its old bucket has been migrated (R6).
+//   S2  Copy the pair, then re-read the slot: it must hold the same entry.
+//       A key outside the filter is trusted only then (R4b).
+//   S3  Re-read the bucket word before returning an entry (R3).
+//
 //   With EVICT false (a map without a limit, or one created to fail when
 //   full) an add or put that finds no pair, or a full bucket and no table
 //   to grow into, is refused: it returns "nomem" and changes nothing.
@@ -112,6 +122,7 @@ module shared_map {
   const CHECK_MISMATCH: bool  // R4b
   const EVICT: bool           // E1, E2: evict instead of refusing for lack of memory
   const EVICT_VALIDATE: bool  // E3
+  const SCAN_VALIDATE: bool   // S2: a scan re-reads the slot after copying the pair
 
   type Slot = { pair: int, tok: int, st: str, hk: int }   // st: E L D F
   type Word = { bits: Set[int], ver: int, frozen: bool, done: bool }
@@ -154,6 +165,14 @@ module shared_map {
     vi: int,            // victim: slot, pair, token
     vp: int,
     vt: int,
+    // scan
+    scanning: bool,
+    sr: int,            // cursor: position in reverse-bit order of the largest table
+    pk: int,            // key copied from the pair
+    st0: int,           // table current when the scan started
+    sabs: Set[int],     // ghost: keys absent at some moment of the scan
+    sret: Set[int],     // ghost: keys returned
+    sseen: int -> Set[int],  // ghost: values each key had during the scan
   }
 
   type State = {
@@ -166,6 +185,9 @@ module shared_map {
     hand: int,              // next bucket to scan for eviction
     evicted: int,           // ghost: evictions made
     refused: int,           // ghost: calls refused for lack of a pair
+    scans: int,             // ghost: scans finished
+    scanGrew: bool,         // ghost: a scan finished in a larger table than it began in
+    sdups: int,             // ghost: keys a scan returned more than once
     spec: int -> int,       // ghost: key -> value, 0 = absent
     procs: int -> Proc,
     faults: Set[str],
@@ -196,6 +218,7 @@ module shared_map {
     mt: 0, mb: 0, mi: 0, mw: W0, mp: -1, mtk: 0, mhk: -1, dw: W0,
     wrote: false, mall: false, ret: "",
     emem: false, et: 0, eb: 0, ew: W0, ei: 0, en: 0, etry: 0, vi: -1, vp: -1, vt: 0,
+    scanning: false, sr: 0, pk: -1, st0: 0, sabs: Set(), sret: Set(), sseen: Map(),
   }
 
   pure def minOf(xs: Set[int], dflt: int): int =
@@ -235,6 +258,33 @@ module shared_map {
      .upd(p, { ...IDLE, opi: me.opi + 1 })
   }
 
+  // ---- scan cursor ---------------------------------------------------
+  // The cursor is a position in reverse-bit order of the largest table, of
+  // SB bits.  Its bucket in table t is the low t bits of the position
+  // reversed, so the buckets a bucket of table t splits into when the table
+  // doubles are adjacent, and the cursor stays valid as the index grows.
+  pure val SB = TABLES - 1
+  pure def rev(r: int): int =
+    if (SB == 0) 0
+    else 0.to(SB - 1).fold(0, (a, j) => if ((r / 2^j) % 2 == 1) a + 2^(SB - 1 - j) else a)
+  pure def scanBucket(t: int, r: int): int = rev(r) % nb(t)
+  // the first position past the block of bucket scanBucket(t, r)
+  pure def scanNext(t: int, r: int): int = {
+    val block = 2^(SB - t)
+    (r / block + 1) * block
+  }
+
+  // a scan with filter f returns keys >= f (the model's prefix)
+  pure def scanned(f: int, k: int): bool = k >= f
+
+  // the scan ends: every key present throughout it must have been returned
+  pure def finishScan(s: State, p: int, me: Proc): State =
+    { ...s, scans: s.scans + 1, scanGrew: s.scanGrew or me.c > me.st0 }
+      .flt(KEYS.exists(k => scanned(me.key, k) and not(me.sabs.contains(k)) and
+                            not(me.sret.contains(k))),
+           "scan missed a key present throughout")
+      .upd(p, { ...IDLE, opi: me.opi + 1 })
+
   // start migrating bucket b of table t
   pure def migrate(me: Proc, t: int, b: int, every: bool, ret: str): Proc =
     { ...me, pc: "M0", mt: t, mb: b, mi: 0, mall: every, ret: ret, wrote: false }
@@ -258,7 +308,11 @@ module shared_map {
       else {
         val k = script[me.opi].key
         val base = { ...me, pc: "S0", key: k, seen: Set(s.spec.get(k)) }
-        if (op == "add" or op == "put") {
+        if (op == "scan")
+          s.upd(p, { ...base, pc: "Q0", scanning: true, sr: 0, i: 0, st0: s.cur,
+                     sabs: KEYS.filter(x => s.spec.get(x) == 0), sret: Set(),
+                     sseen: KEYS.mapBy(x => Set(s.spec.get(x))) })
+        else if (op == "add" or op == "put") {
           // allocate and fill a private pair
           val q = minOf(ALL_PAIRS.filter(x => s.pairs.get(x).free), -1)
           if (q < 0 and EVICT)
@@ -507,6 +561,66 @@ module shared_map {
         s1.upd(p, { ...me, pc: "B0" })
     }
 
+    // ---- scan ---------------------------------------------------------
+    // S1  Walk buckets in cursor order; a bucket of the current table is read
+    //     only after its old bucket has been migrated (R6).
+    // S2  Copy the pair, then re-read the slot: the pair may have been freed
+    //     and reused.  A key outside the filter is trusted only then (R4b).
+    // S3  Re-read the bucket word before returning (R3).
+    else if (pc == "Q0")
+      s.upd(p, { ...me, pc: "Q1", c: s.cur })
+    else if (pc == "Q1")
+      if (s.prev > me.c)
+        s.upd(p, { ...me, pc: "Q0" })
+      else if (s.prev < me.c and HELP_FIRST)
+        s.upd(p, migrate(me, s.prev, scanBucket(s.prev, me.sr), false, "Q2"))
+      else
+        s.upd(p, { ...me, pc: "Q2" })
+    else if (pc == "Q2") {
+      val w = s.words.get(wk(me.c, scanBucket(me.c, me.sr)))
+      if (w.frozen) s.upd(p, { ...me, pc: "Q0" })
+      else s.upd(p, { ...me, pc: "Q3", w: w })
+    }
+    else if (pc == "Q3") {
+      val j = nextIn(me.w.bits, me.i)
+      if (j >= CAP) {
+        // bucket done: on to the next position
+        val r = scanNext(me.c, me.sr)
+        if (r >= 2^SB) s.finishScan(p, me)
+        else s.upd(p, { ...me, pc: "Q0", sr: r, i: 0 })
+      } else {
+        val x = s.slots.get(sk(me.c, scanBucket(me.c, me.sr), j))
+        if (x.st == "L") s.upd(p, { ...me, pc: "Q4", i: j, fp: x.pair, ft: x.tok })
+        else if (x.st == "F") s.upd(p, { ...me, pc: "Q0", i: j })
+        else s.upd(p, { ...me, i: j + 1 })
+      }
+    }
+    else if (pc == "Q4")
+      // copy key and value from the pair block, which may have been reused
+      s.upd(p, { ...me, pc: "Q5", pk: s.pairs.get(me.fp).key, rv: s.pairs.get(me.fp).v })
+    else if (pc == "Q5") {
+      val x = s.slots.get(sk(me.c, scanBucket(me.c, me.sr), me.i))
+      if (not(scanned(me.key, me.pk)) and not(CHECK_MISMATCH))
+        // R4b off: a key outside the filter is trusted at once
+        s.upd(p, { ...me, pc: "Q3", i: me.i + 1 })
+      else if (not(SCAN_VALIDATE) or (x.st == "L" and x.pair == me.fp and x.tok == me.ft))
+        s.upd(p, { ...me, pc: "Q6" })
+      else
+        s.upd(p, { ...me, pc: "Q3" })       // the slot changed: read it again
+    }
+    else if (pc == "Q6")
+      if (not(scanned(me.key, me.pk)))
+        s.upd(p, { ...me, pc: "Q3", i: me.i + 1 })
+      else if (VALIDATE_WORD and s.words.get(wk(me.c, scanBucket(me.c, me.sr))) != me.w)
+        s.upd(p, { ...me, pc: "Q2" })       // R3: read the word again, same slot
+      else {
+        // returned
+        val ok = me.sseen.keys().contains(me.pk) and me.sseen.get(me.pk).contains(me.rv)
+        { ...s, sdups: if (me.sret.contains(me.pk)) s.sdups + 1 else s.sdups }
+          .flt(not(ok), "scan returned a value the key never had during the scan")
+          .upd(p, { ...me, pc: "Q3", i: me.i + 1, sret: me.sret.union(Set(me.pk)) })
+      }
+
     // ---- migrate bucket (mt, mb) --------------------------------------
     else if (pc == "M0") {
       val w = s.words.get(ok)
@@ -597,6 +711,10 @@ module shared_map {
     { ...s, procs: s.procs.keys().mapBy(q => {
         val m = s.procs.get(q)
         if (m.pc == "idle" or m.pc == "end") m
+        else if (m.scanning)
+          { ...m, seen: m.seen.union(Set(s.spec.get(m.key))),
+                  sabs: m.sabs.union(KEYS.filter(x => s.spec.get(x) == 0)),
+                  sseen: m.sseen.keys().mapBy(x => m.sseen.get(x).union(Set(s.spec.get(x)))) }
         else { ...m, seen: m.seen.union(Set(s.spec.get(m.key))) } }) }
 
   var s: State
@@ -618,6 +736,9 @@ module shared_map {
       hand: 0,
       evicted: 0,
       refused: 0,
+      scans: 0,
+      scanGrew: false,
+      sdups: 0,
       spec: KEYS.mapBy(k => {
         val at = 0.to(N0 - 1).filter(q => INIT[q] == k)
         if (at == Set()) 0 else 50 + minOf(at, 0) }),
@@ -701,6 +822,10 @@ module shared_map {
   val neverEvicted = s.evicted == 0
   // expected to be VIOLATED where a refusal for lack of a pair is possible
   val neverRefused = s.refused == 0
+  // expected to be VIOLATED in the scan configurations
+  val neverScanned = s.scans == 0
+  val neverScanGrew = not(s.scanGrew)
+  val neverScanDup = s.sdups == 0
 
   val safety = and { noFault, noDangling, matchesSpec, uniqueKeys, noLeak }
 }
@@ -718,7 +843,7 @@ module map_churn {
                [{ op: "put", key: 0 }],
                [{ op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // two adders of the same key and a remover
@@ -727,7 +852,7 @@ module map_add_add {
     SCRIPTS = [[{ op: "add", key: 0 }], [{ op: "add", key: 0 }],
                [{ op: "remove", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // growth against a reader
@@ -736,7 +861,7 @@ module map_grow_get {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "get", key: 0 }, { op: "get", key: 2 }]],
     CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // growth against a replace of a key being moved
@@ -745,7 +870,7 @@ module map_grow_put {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "put", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // growth against a remove of a key being moved
@@ -754,7 +879,7 @@ module map_grow_remove {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "remove", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // two growers, so migration is helped
@@ -762,7 +887,7 @@ module map_grow_grow {
   import shared_map(
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // two helpers and a remover of a moved key
@@ -771,7 +896,7 @@ module map_grow_3 {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }],
                [{ op: "remove", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // two helpers and a replace of a moved key
@@ -780,7 +905,7 @@ module map_grow_3put {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }],
                [{ op: "put", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 5, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // two successive growths (1 -> 2 -> 4 buckets) with one slot per bucket
@@ -789,7 +914,7 @@ module map_grow_twice {
     SCRIPTS = [[{ op: "add", key: 1 }, { op: "add", key: 2 }],
                [{ op: "put", key: 0 }, { op: "get", key: 0 }]],
     CAP = 1, TABLES = 3, PAIRS = 4, INIT = [0],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // no table left to grow into
@@ -797,7 +922,7 @@ module map_nomem {
   import shared_map(
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }, { op: "get", key: 1 }]],
     CAP = 2, TABLES = 1, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // a map that refuses when full: no pair left until a remove frees one,
@@ -807,7 +932,7 @@ module map_fail_mem {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "remove", key: 1 }, { op: "get", key: 2 }],
                [{ op: "put", key: 1 }, { op: "get", key: 1 }]],
     CAP = 3, TABLES = 1, PAIRS = 3, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // ---------------------------------------------------------------------
@@ -820,7 +945,7 @@ module map_no_freeze_put {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "put", key: 0 }, { op: "get", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = false, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = false, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // R5c order reversed: a slow helper can bring back a removed key
@@ -829,7 +954,7 @@ module map_done_first {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }],
                [{ op: "remove", key: 0 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = false, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = false, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // R3 off: acting on a slot that was recycled and claimed but not published
@@ -839,7 +964,7 @@ module map_no_validate {
                [{ op: "put", key: 0 }],
                [{ op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = false, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = false, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // R6 off: working in the new table before the old bucket has been moved
@@ -848,7 +973,7 @@ module map_no_help {
     SCRIPTS = [[{ op: "add", key: 2 }],
                [{ op: "get", key: 0 }, { op: "get", key: 2 }]],
     CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = false, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = false, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // a replace frees a pair that an add of a different key then reuses, while
@@ -858,7 +983,7 @@ module map_reuse {
     SCRIPTS = [[{ op: "put", key: 0 }], [{ op: "add", key: 1 }],
                [{ op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
-    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // R4b off: a false "not this key" from a reused block
@@ -868,7 +993,7 @@ module map_no_mismatch_check {
                [{ op: "get", key: 0 }]],
     CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true,
-    CHECK_MISMATCH = false, EVICT = false, EVICT_VALIDATE = true).*
+    CHECK_MISMATCH = false, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // ---------------------------------------------------------------------
@@ -882,7 +1007,7 @@ module map_evict_mem {
                [{ op: "remove", key: 1 }]],
     CAP = 3, TABLES = 1, PAIRS = 2, INIT = [0, 1],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true,
-    EVICT = true, EVICT_VALIDATE = true).*
+    EVICT = true, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // E1: two adds evict at once, and may choose the same victim
@@ -891,7 +1016,7 @@ module map_evict_two {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 3 }], [{ op: "get", key: 0 }]],
     CAP = 3, TABLES = 1, PAIRS = 2, INIT = [0, 1],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true,
-    EVICT = true, EVICT_VALIDATE = true).*
+    EVICT = true, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // E1 against an insert that is claiming a slot: a remove frees a pair, an add claims with it, another add must evict
@@ -900,7 +1025,7 @@ module map_evict_claim {
     SCRIPTS = [[{ op: "remove", key: 0 }], [{ op: "add", key: 2 }], [{ op: "add", key: 3 }]],
     CAP = 2, TABLES = 1, PAIRS = 2, INIT = [0, 1],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true,
-    EVICT = true, EVICT_VALIDATE = true).*
+    EVICT = true, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // E2: the bucket is full and there is no table to grow into
@@ -909,7 +1034,7 @@ module map_evict_bucket {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "put", key: 0 }], [{ op: "get", key: 1 }]],
     CAP = 2, TABLES = 1, PAIRS = 4, INIT = [0, 1],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true,
-    EVICT = true, EVICT_VALIDATE = true).*
+    EVICT = true, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // E1 while the index grows: the evictor scans buckets that are being migrated
@@ -918,7 +1043,7 @@ module map_evict_grow {
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }], [{ op: "get", key: 1 }]],
     CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true,
-    EVICT = true, EVICT_VALIDATE = true).*
+    EVICT = true, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
 
 // E3 off
@@ -927,5 +1052,95 @@ module map_evict_no_validate {
     SCRIPTS = [[{ op: "remove", key: 0 }], [{ op: "add", key: 2 }], [{ op: "add", key: 3 }]],
     CAP = 2, TABLES = 1, PAIRS = 2, INIT = [0, 1],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true,
-    EVICT = true, EVICT_VALIDATE = false).*
+    EVICT = true, EVICT_VALIDATE = false, SCAN_VALIDATE = true).*
+}
+
+// ---------------------------------------------------------------------
+// Scan (S1 to S3).  A scan must return every key present throughout it,
+// and only values a key had during it; duplicates are allowed.
+// ---------------------------------------------------------------------
+
+// a scan across growth, while a replace runs on a key that moves
+module map_scan_grow {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 0 }], [{ op: "add", key: 2 }, { op: "put", key: 1 }]],
+    CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// a scan across two growths (1 -> 2 -> 4 buckets) with one slot per bucket
+module map_scan_grow_twice {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 0 }], [{ op: "add", key: 1 }, { op: "add", key: 2 }]],
+    CAP = 1, TABLES = 3, PAIRS = 4, INIT = [0],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// a scan against remove + add of one key and a replace of another
+module map_scan_churn {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 0 }], [{ op: "remove", key: 0 }, { op: "add", key: 0 }],
+               [{ op: "put", key: 1 }]],
+    CAP = 2, TABLES = 1, PAIRS = 4, INIT = [0, 1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// a slot emptied and claimed, not yet published, while the scan reads it
+module map_scan_claim {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 0 }], [{ op: "remove", key: 0 }], [{ op: "add", key: 2 }]],
+    CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0, 1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// a filtered scan: the pair of the key it wants is replaced, freed and
+// reused for a key outside the filter
+module map_scan_reuse {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 1 }], [{ op: "put", key: 1 }], [{ op: "add", key: 0 }]],
+    CAP = 2, TABLES = 1, PAIRS = 2, INIT = [1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// a key the scan has returned moves past the cursor when the index grows,
+// so it may be returned twice
+module map_scan_dup {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 0 }], [{ op: "add", key: 2 }]],
+    CAP = 2, TABLES = 2, PAIRS = 3, INIT = [1, 0],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// Each scan rule removed.  These are expected to FAIL `safety`.
+
+// S2 off: the copied pair is not confirmed against the slot
+module map_scan_no_validate {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 1 }], [{ op: "put", key: 1 }], [{ op: "add", key: 0 }]],
+    CAP = 2, TABLES = 1, PAIRS = 2, INIT = [1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = false).*
+}
+
+// R4b off in the scan: a key outside the filter is trusted at once
+module map_scan_no_mismatch_check {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 1 }], [{ op: "put", key: 1 }], [{ op: "add", key: 0 }]],
+    CAP = 2, TABLES = 1, PAIRS = 2, INIT = [1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = false, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// S3 (R3) off: an unpublished claim is returned
+module map_scan_no_word_check {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 0 }], [{ op: "remove", key: 0 }], [{ op: "add", key: 2 }]],
+    CAP = 2, TABLES = 1, PAIRS = 3, INIT = [0, 1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = false, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
+}
+
+// S1 (R6) off: a bucket of the new table is read before its old bucket moved
+module map_scan_no_help {
+  import shared_map(
+    SCRIPTS = [[{ op: "scan", key: 0 }], [{ op: "add", key: 2 }, { op: "put", key: 1 }]],
+    CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = false, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true, SCAN_VALIDATE = true).*
 }
