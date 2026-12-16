@@ -39,7 +39,11 @@ for optimistic concurrency
 copying the whole value
 - The index grows as the map fills; any process in a call helps the move
 - Optional memory limit: when it is reached the map evicts the entries written
-longest ago instead of failing
+longest ago, or, if created with `shr_map_create_mode` and `SM_FAIL_WHEN_FULL`,
+refuses adds and puts with `SH_ERR_NOMEM` and leaves its entries alone.  A
+fail-when-full map at its limit also refuses a put that replaces a value, since
+the new value is written before the old one is freed; and because freed blocks
+are never merged, one that has filled with small values may refuse a large one
 - Every value returned is a copy in the caller's buffer, so a reader never
 holds a reference into shared memory
 - Test name to verify that it is a valid map
@@ -148,7 +152,8 @@ adds, replaces, removes and reads keys chosen at random (4 calls in 10 are
 reads), and every value that comes back is checked against its key.  At the end
 the keys still present are counted by reading each one, by the map's own count,
 and by the inserts less the removes the threads saw succeed; all three must
-agree.  With a memory limit the map evicts, so only the first two are compared.
+agree.  With a memory limit the map evicts, so only the first two are compared,
+unless `-f` (before the other arguments) makes it refuse instead of evicting.
 
 On the same laptop 8 threads make about 6 million calls per second on a map of
 a few thousand keys, and 4 to 5 million while filling a map of 100,000 keys

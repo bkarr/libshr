@@ -35,6 +35,7 @@ THE SOFTWARE.
 
 #include "shared_int.h"
 #include <shared_map.h>
+#include <stdio.h>
 
 
 static void test_create_error_paths( void ) {
@@ -2496,6 +2497,78 @@ static void test_put_bucket_eviction( void ) {
 }
 
 
+static void test_fail_when_full( void ) {
+
+    shr_map_s *map = NULL;
+    shr_map_s *other = NULL;
+    void *buffer = NULL;
+    size_t buff_size = 0;
+    char key[ 32 ];
+    char value[ 64 ];
+    sm_item_s result = {0};
+
+    assert( shr_map_create_mode( &map, "testfail", 4096, 7 ) == SH_ERR_ARG );
+    assert( shr_map_create_mode( &map, "testfail", 4096, SM_FAIL_WHEN_FULL ) == SH_OK );
+    assert( shr_map_when_full( map ) == SM_FAIL_WHEN_FULL );
+
+    // the mode is kept in the map, so every handle sees it
+    assert( shr_map_open( &other, "testfail" ) == SH_OK );
+    assert( shr_map_when_full( other ) == SM_FAIL_WHEN_FULL );
+    assert( shr_map_close( &other ) == SH_OK );
+
+    // fill until the limit refuses a put
+    int n = 0;
+    for ( ; n < 1000; n++ ) {
+
+        snprintf( key, sizeof(key), "key %d", n );
+        snprintf( value, sizeof(value), "value %d 1234567890123456789012345678901234567890", n );
+        result = shr_map_put( map, (uint8_t*) key, strlen( key ), value, strlen( value ),
+                              &buffer, &buff_size );
+        if ( result.status != SH_OK ) {
+
+            break;
+        }
+    }
+
+    assert( result.status == SH_ERR_NOMEM );
+    assert( n >= 20 );
+    assert( shr_map_count( map ) == n );
+
+    // nothing was evicted, and the refused key is absent
+    for ( int i = 0; i < n; i++ ) {
+
+        snprintf( key, sizeof(key), "key %d", i );
+        snprintf( value, sizeof(value), "value %d 1234567890123456789012345678901234567890", i );
+        result = shr_map_get( map, (uint8_t*) key, strlen( key ), &buffer, &buff_size );
+        assert( result.status == SH_OK );
+        assert( result.vlength == strlen( value ) );
+        assert( memcmp( value, result.value, result.vlength ) == 0 );
+    }
+
+    snprintf( key, sizeof(key), "key %d", n );
+    result = shr_map_get( map, (uint8_t*) key, strlen( key ), &buffer, &buff_size );
+    assert( result.status == SH_ERR_NO_MATCH );
+
+    // a remove makes room for a pair of the same size in the same bucket
+    snprintf( key, sizeof(key), "key %d", 0 );
+    snprintf( value, sizeof(value), "value %d 1234567890123456789012345678901234567890", 0 );
+    result = shr_map_remove( map, (uint8_t*) key, strlen( key ), &buffer, &buff_size );
+    assert( result.status == SH_OK );
+    assert( shr_map_count( map ) == n - 1 );
+    result = shr_map_add( map, (uint8_t*) key, strlen( key ), value, strlen( value ),
+                          &buffer, &buff_size );
+    assert( result.status == SH_OK );
+    assert( shr_map_count( map ) == n );
+
+    // the default mode evicts
+    assert( shr_map_destroy( &map ) == SH_OK );
+    assert( shr_map_create( &map, "testfail", 4096 ) == SH_OK );
+    assert( shr_map_when_full( map ) == SM_EVICT_WHEN_FULL );
+    assert( shr_map_destroy( &map ) == SH_OK );
+    free( buffer );
+}
+
+
 int main( void ) {
 
     /*
@@ -2531,6 +2604,7 @@ int main( void ) {
     test_put_bucket_eviction();
     status = shr_map_destroy( &map );
     assert( status == SH_OK );
+    test_fail_when_full();
 
     return 0;
 }

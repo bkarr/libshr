@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.18.2
+Version: 0.19.0 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
 License: MIT
 
 The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
@@ -44,7 +44,7 @@ The build system creates:
 - `lib/libshr.so` - shared library
 - `sharedq/sharedq` - command-line queue management utility
 - `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness for the queue
-- `sharedmap/sharedmap` - command-line map utility (create, destroy, list, add, put, get, remove, update, delete, attr, select, load)
+- `sharedmap/sharedmap` - command-line map utility (create, with `-f` for fail-when-full; destroy, list, add, put, get, remove, update, delete, attr, select, load)
 - `shrmap_harness/shrmap_harness` - multi-threaded stress test harness for the map
 
 ## Testing
@@ -81,8 +81,9 @@ cd shrmap_harness
 
 ./shrmap_harness 8 2000 200000            # unlimited map
 ./shrmap_harness 8 20000 200000 4194304   # 4 MB limit, exercises eviction
+./shrmap_harness -f 8 20000 200000 4194304   # 4 MB limit, refuses when full
 ```
-Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure.
+Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict, but kept with `-f`, which creates the map with `SM_FAIL_WHEN_FULL`). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure.
 
 ## Architecture
 
@@ -96,7 +97,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Implemented using lock-free linked list in shared memory with atomic operations
 
 **shared_map** (`src/shared_map.c`, `include/shared_map.h`)
-- Hash map with arbitrary-sized keys and values, vector values with per-field types, and an optional size limit with eviction
+- Hash map with arbitrary-sized keys and values, vector values with per-field types, and an optional size limit with eviction, or with refusal (`shr_map_create_mode` with `SM_FAIL_WHEN_FULL`)
 - Operations: `add` (fail if present), `put` (insert or replace), `update` / `delete` (conditional on a state token), `remove`, `get`, `get_select` (part of one field), `get_attr` (field types and lengths), each with a vector form where it applies
 - Every value returned is a copy in the caller's buffer; there is no zero-copy access (see below for why)
 - All of the above are lock-free. A get writes to shared memory only to raise and lower the count of calls in progress (and, when that count shows it is alone, to free retired indexes)
@@ -119,7 +120,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Data slots: variable-size allocation with header (timestamp, unique ID, type, vector count, length)
 
 **Map Layout** (layout version 3):
-- Header slots after `BASE`: current index, previous index (differs from current only while growing), hash seed, list of retired indexes, count of calls in progress, eviction scan hand, growth retry mark, slots held by live pairs
+- Header slots after `BASE`: current index, previous index (differs from current only while growing), hash seed (low 32 bits; bit 32 is the fail-when-full flag, set at create and never changed), list of retired indexes, count of calls in progress, eviction scan hand, growth retry mark, slots held by live pairs
 - An index is a descriptor (bucket count, next index, segment size, segment slots) and one or more segments of buckets. It is normally one block, with the descriptor in the spare slots of its first bucket; a map at its size limit may build it from smaller free blocks
 - A bucket is 64 slots: bucket word (bitmap of slots in use plus frozen/done flags, version counter) and 20 two-word entries
 - An entry is (low: pair slot, size class, 14-bit hash tag, frozen/dead flags; high: token). Tokens come from `ID_CNTR` and are never reused
@@ -131,7 +132,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - A hit or a miss is acted on only after re-reading the bucket word
 - Growth doubles the index: freeze the old bucket word, freeze each entry, copy old slot i to slot i of its destination bucket, mark the bucket done. Any thread may help, and an operation that sees growth first migrates the old bucket for its key
 - Retired indexes go on a deferred list and are freed when a call that is ending finds itself the only call in progress. A process that dies inside a call leaves that count raised, and retired indexes are then never freed
-- Eviction (size-limited maps only): scan buckets from a shared hand, prefer entries of the request's size class or the two above, evict the lowest token (least recently written) of a small sample, and give its block straight to the evicting thread. A full bucket that cannot grow evicts its own lowest token. A map without a limit returns `SH_ERR_NOMEM` instead
+- Eviction (size-limited maps only): scan buckets from a shared hand, prefer entries of the request's size class or the two above, evict the lowest token (least recently written) of a small sample, and give its block straight to the evicting thread. A full bucket that cannot grow evicts its own lowest token. A map without a limit, or one created with `SM_FAIL_WHEN_FULL`, returns `SH_ERR_NOMEM` instead (the model's `EVICT = false`); a fail-when-full map grows its index whenever a bucket is full, without the `growth_pays` test
 - Pairs and index segments come from `alloc_exact_data`, which splits a larger free block and returns the remainder to the free lists. Blocks are never merged, so a limited map that has filled with small values cannot later store large ones
 
 **Memory Model**:

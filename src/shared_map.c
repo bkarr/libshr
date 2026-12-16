@@ -130,7 +130,7 @@ enum shr_map_disp
 
     CURRENT_IDX = BASE,     // active hash index
     PREV_IDX,               // index being retired, same as current when not growing
-    SEED,                   // seed value for hash function
+    SEED,                   // seed value for hash function (low 32 bits), and map flags
     DEFER_HEAD,             // list of retired indexes waiting to be released
     ACCESSORS,              // count of calls in progress, in all processes
     EVICT_HAND,             // next bucket to scan for an entry to evict
@@ -141,6 +141,10 @@ enum shr_map_disp
 };
 
 
+// map flags, in the SEED slot above the 32 bits of the seed
+#define FAIL_WHEN_FULL  ( 1L << 32 )    // refuse rather than evict at the size limit
+
+
 /*
     map structure
 */
@@ -149,6 +153,7 @@ struct shr_map
 
     BASEFIELDS;
     uint32_t seed;
+    bool fail_full;         // copy of FAIL_WHEN_FULL, which never changes
 
 };
 
@@ -404,7 +409,8 @@ static long *reach(
 static sh_status_e format_as_map(
 
     shr_map_s *map,         // pointer to map struct -- not NULL
-    size_t max_size         // max memory limit
+    size_t max_size,        // max memory limit
+    sm_full_e when_full     // evict or fail at the limit
 
 )   {
 
@@ -431,7 +437,11 @@ static sh_status_e format_as_map(
     array[ CURRENT_IDX ] = desc;
     array[ PREV_IDX ] = desc;
     srand( time(NULL) );
-    array[ SEED ] = rand();
+    array[ SEED ] = (uint32_t) rand();
+    if ( when_full == SM_FAIL_WHEN_FULL ) {
+
+        array[ SEED ] |= FAIL_WHEN_FULL;
+    }
 
     return SH_OK;
 }
@@ -827,8 +837,9 @@ static void grow_before_limit(
 /*
     alloc_or_evict -- allocates slots, evicting entries if allowed and needed
 
-    Eviction applies only to a map created with a size limit.  It evicts
-    entries whose memory can be reused for this request.
+    Eviction applies only to a map created with a size limit that evicts
+    when full.  It evicts entries whose memory can be reused for this
+    request.
 */
 static view_s alloc_or_evict(
 
@@ -840,7 +851,7 @@ static view_s alloc_or_evict(
 
     view_s view = alloc_exact_data( (shr_base_s*)map, space );
 
-    if ( !evict || map->current->array[ MAX_SIZE ] == 0 ) {
+    if ( !evict || map->fail_full || map->current->array[ MAX_SIZE ] == 0 ) {
 
         return view;
     }
@@ -2272,16 +2283,18 @@ static sm_item_s map_store(
 
         if ( claimed < 0 ) {
 
-            // a map with a size limit grows only if that holds more entries
-            bool limited = ( map->current->array[ MAX_SIZE ] != 0 );
-            if ( ( !limited || growth_pays( map ) ) &&
+            // a map that evicts at its size limit grows only if that holds
+            // more entries; one that fails when full grows while it can,
+            // since otherwise this call is refused with memory to spare
+            bool evicts = ( map->current->array[ MAX_SIZE ] != 0 && !map->fail_full );
+            if ( ( !evicts || growth_pays( map ) ) &&
                  grow_index( map ) == SH_OK ) {
 
                 continue;
             }
 
-            // a map at its size limit makes room in this bucket instead
-            if ( map->current->array[ MAX_SIZE ] == 0 || !evict_oldest( map, &pr ) ) {
+            // a map that evicts makes room in this bucket instead
+            if ( !evicts || !evict_oldest( map, &pr ) ) {
 
                 return result;
             }
@@ -2550,7 +2563,7 @@ static sm_item_s hash_value_attr(
 
 
 /*
-    shr_map_create -- create shared memory map using name
+    shr_map_create_mode -- create shared memory map using name
 
     Creates shared map using name to mmap POSIX shared memory object.
 
@@ -2562,28 +2575,38 @@ static sm_item_s hash_value_attr(
     
     The value needs to be a multiple of 4096. If the value is 0, then no limit is enforced.
 
+    when_full chooses what happens at the limit.  SM_EVICT_WHEN_FULL evicts
+    as described above.  SM_FAIL_WHEN_FULL never evicts: an add or put that
+    needs memory the limit does not allow fails with SH_ERR_NOMEM, and the
+    map is unchanged.  A remove frees memory for later calls, but freed
+    blocks are never merged, so a map that has filled with small values may
+    still refuse a large one.  A map without a limit behaves the same either
+    way, and fails only when the system has no memory.
+
     returns sh_status_e:
 
     SH_OK           on success
     SH_ERR_ARG      if pointer to map struct or map name is NULL, or max_size is 
-                    not 0 or a multiple of 4096
+                    not 0 or a multiple of 4096, or when_full is not valid
     SH_ERR_ACCESS   on permissions error for map name
     SH_ERR_EXIST    if map already exists
     SH_ERR_NOMEM    if not enough memory to allocate
     SH_ERR_PATH     if error in map name
     SH_ERR_SYS      if system call returns an error
 */
-extern sh_status_e shr_map_create(
+extern sh_status_e shr_map_create_mode(
 
     shr_map_s **map,            // address of map struct pointer -- not NULL
     char const * const name,	// name of map as a null terminated string -- not NULL
-    size_t max_size		        // max memory size limit of map allowed before evicting 
+    size_t max_size,            // max memory size limit of map allowed, or 0 for none
+    sm_full_e when_full         // what an add or put does when the map is full
 
 )   {
 
     if ( map == NULL || 
          name == NULL || 
-         ( max_size != 0 && ( max_size & ( PAGE_SIZE - 1 ) ) ) ) {
+         ( max_size != 0 && ( max_size & ( PAGE_SIZE - 1 ) ) ) ||
+         ( when_full != SM_EVICT_WHEN_FULL && when_full != SM_FAIL_WHEN_FULL ) ) {
 
         return SH_ERR_ARG;
     }
@@ -2606,7 +2629,7 @@ extern sh_status_e shr_map_create(
         return status;
     }
 
-    status = format_as_map( *map, max_size );
+    status = format_as_map( *map, max_size, when_full );
     if ( status ) {
 
         free( *map );
@@ -2614,10 +2637,46 @@ extern sh_status_e shr_map_create(
     
     } else {
 
-        (*map)->seed = (*map)->current->array[ SEED ];
+        (*map)->seed = (uint32_t) (*map)->current->array[ SEED ];
+        (*map)->fail_full = ( (*map)->current->array[ SEED ] & FAIL_WHEN_FULL ) != 0;
     }
 
     return status;
+}
+
+
+/*
+    shr_map_create -- create shared memory map using name
+
+    The same as shr_map_create_mode with SM_EVICT_WHEN_FULL.
+*/
+extern sh_status_e shr_map_create(
+
+    shr_map_s **map,            // address of map struct pointer -- not NULL
+    char const * const name,	// name of map as a null terminated string -- not NULL
+    size_t max_size		        // max memory size limit of map allowed before evicting 
+
+)   {
+
+    return shr_map_create_mode( map, name, max_size, SM_EVICT_WHEN_FULL );
+}
+
+
+/*
+    shr_map_when_full -- returns what an add or put does when the map is full
+*/
+extern sm_full_e shr_map_when_full(
+
+    shr_map_s *map              // pointer to map struct -- not NULL
+
+)   {
+
+    if ( map == NULL || !map->fail_full ) {
+
+        return SM_EVICT_WHEN_FULL;
+    }
+
+    return SM_FAIL_WHEN_FULL;
 }
 
 
@@ -2746,7 +2805,8 @@ extern sh_status_e shr_map_open(
         return SH_ERR_STATE;
     }
     
-    (*map)->seed = (*map)->current->array[ SEED ];
+    (*map)->seed = (uint32_t) (*map)->current->array[ SEED ];
+    (*map)->fail_full = ( (*map)->current->array[ SEED ] & FAIL_WHEN_FULL ) != 0;
 
     return SH_OK;
 }

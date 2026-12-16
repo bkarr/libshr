@@ -37,7 +37,8 @@ THE SOFTWARE.
 
     With a size limit the map evicts entries when it is full, so the third
     count no longer applies and a call may run out of memory; the values and
-    the other two counts are still checked.
+    the other two counts are still checked.  With -f the map refuses adds
+    and puts at its limit instead of evicting, so all three counts apply.
 */
 
 #include <shared_map.h>
@@ -77,6 +78,7 @@ static long thread_count;
 static long key_count;
 static long iterations;
 static size_t max_size;
+static bool fail_full;          // the map refuses at its limit rather than evicting
 static pthread_barrier_t start_line;
 static tally_s *tallies;
 
@@ -224,7 +226,9 @@ static void *worker(void *arg)
 
 static void usage(char *name)
 {
-    printf("%s <threads> <keys> <iterations per thread> [<max size>]\n\n", name);
+    printf("%s [-f] <threads> <keys> <iterations per thread> [<max size>]\n\n", name);
+    printf("  -f            with a max size, refuse adds and puts at the limit\n");
+    printf("                instead of evicting, so inserts less removes is checked\n");
     printf("  <threads>     threads working on the map at once\n");
     printf("  <keys>        distinct keys shared by all the threads\n");
     printf("  <iterations>  calls made by each thread\n");
@@ -235,8 +239,15 @@ static void usage(char *name)
 
 int main(int argc, char **argv)
 {
+    char *name = argv[0];
+    if (argc > 1 && strcmp(argv[1], "-f") == 0) {
+        fail_full = true;
+        argc--;
+        argv++;
+    }
+
     if (argc < 4 || argc > 5) {
-        usage(argv[0]);
+        usage(name);
         return 1;
     }
 
@@ -246,7 +257,7 @@ int main(int argc, char **argv)
     max_size = (argc == 5) ? (size_t)atol(argv[4]) : 0;
 
     if (thread_count < 1 || key_count < 1 || iterations < 1) {
-        usage(argv[0]);
+        usage(name);
         return 1;
     }
 
@@ -254,8 +265,9 @@ int main(int argc, char **argv)
     if (shr_map_open(&map, MAPNAME) == SH_OK) {
         shr_map_destroy(&map);      // left by a run that did not finish
     }
-    if (shr_map_create(&map, MAPNAME, max_size) != SH_OK) {
-        fprintf(stderr, "%s: unable to create map\n", argv[0]);
+    if (shr_map_create_mode(&map, MAPNAME, max_size,
+            fail_full ? SM_FAIL_WHEN_FULL : SM_EVICT_WHEN_FULL) != SH_OK) {
+        fprintf(stderr, "%s: unable to create map\n", name);
         return 1;
     }
 
@@ -263,14 +275,14 @@ int main(int argc, char **argv)
     tallies = calloc(thread_count, sizeof(tally_s));
     if (threads == NULL || tallies == NULL ||
         pthread_barrier_init(&start_line, NULL, thread_count + 1) != 0) {
-        fprintf(stderr, "%s: unable to set up threads\n", argv[0]);
+        fprintf(stderr, "%s: unable to set up threads\n", name);
         shr_map_destroy(&map);
         return 1;
     }
 
     for (long i = 0; i < thread_count; i++) {
         if (pthread_create(&threads[i], NULL, worker, (void*)i) != 0) {
-            fprintf(stderr, "%s: unable to start thread\n", argv[0]);
+            fprintf(stderr, "%s: unable to start thread\n", name);
             shr_map_destroy(&map);
             return 1;
         }
@@ -318,8 +330,12 @@ int main(int argc, char **argv)
     stat("/dev/shm/" MAPNAME, &st);
 
     int ok = (total.errors == 0 && count == present);
-    if (max_size == 0) {
+    if (max_size == 0 || fail_full) {
         ok = ok && (expected == present);
+        if (max_size) {
+            ok = ok && ((size_t)st.st_size <= max_size);
+            printf("out of memory=%ld\n", total.nomem);
+        }
         printf("keys present=%ld count=%ld inserts-removes=%ld errors=%ld\n",
             present, count, expected, total.errors);
     } else {

@@ -38,7 +38,7 @@ THE SOFTWARE.
 #include <sys/types.h>
 #include <unistd.h>
 
-#define PERMIT "hvx"
+#define PERMIT "fhvx"
 #define HEX_LINE_LEN 16
 #define HEX_HDR_SPAN 256
 #define SHR_OBJ_DIR "/dev/shm/"
@@ -48,6 +48,7 @@ THE SOFTWARE.
 typedef void (*cmd_f)(int argc, char *argv[], int index);
 
 typedef struct modifiers {
+    bool      fail;
     bool      help;
     bool      hex;
     bool      verbose;
@@ -96,7 +97,7 @@ typedef enum cmd_codes {
 
 void sharedmap_help_create()
 {
-    printf("sharedmap create <name> [<maxsize>]\n");
+    printf("sharedmap [-f] create <name> [<maxsize>]\n");
     printf("\n  --creates a named map in shared memory\n");
     printf("\n  where:\n");
     printf("  <name>\t\tname of map\n");
@@ -104,6 +105,7 @@ void sharedmap_help_create()
     printf("\t\t\tevicts the entries written longest ago; defaults to no limit\n");
     printf("\n   modifiers\t\t effects\n");
     printf("  -----------\t\t---------\n");
+    printf("  -f\t\t\tat the limit, refuse adds and puts instead of evicting\n");
     printf("  -h\t\t\tprints help for the specified command\n");
 }
 
@@ -332,6 +334,9 @@ modifiers_s parse_modifiers(
             continue;
         }
         switch (param[1]) {
+        case 'f' :
+            result.fail = true;
+            break;
         case 'h' :
             result.help = true;
             break;
@@ -530,7 +535,7 @@ void sharedmap_create(int argc, char *argv[], int index)
         return;
     }
 
-    modifiers_s param = parse_modifiers(argc, argv, index, "h");
+    modifiers_s param = parse_modifiers(argc, argv, index, "fh");
     if (param.help) {
         sharedmap_help_create();
         return;
@@ -546,7 +551,8 @@ void sharedmap_create(int argc, char *argv[], int index)
     }
 
     shr_map_s *map = NULL;
-    sh_status_e status = shr_map_create(&map, argv[index + 1], max_size);
+    sh_status_e status = shr_map_create_mode(&map, argv[index + 1], max_size,
+                             param.fail ? SM_FAIL_WHEN_FULL : SM_EVICT_WHEN_FULL);
     if (status == SH_ERR_ARG) {
         printf("sharedmap:  invalid argument for create function\n");
     } else if (status == SH_ERR_ACCESS) {
@@ -616,8 +622,8 @@ void sharedmap_list(int argc, char *argv[], int index)
     }
 
     if (param.verbose) {
-        printf("\n\t  maps  \t\t  count \t\t   size \n");
-        printf("\t--------\t\t---------\t\t----------\n");
+        printf("\n\t  maps  \t\t  count \t\t   size \t when full\n");
+        printf("\t--------\t\t---------\t\t----------\t-----------\n");
     }
 
     char path[PATH_MAX];
@@ -632,8 +638,9 @@ void sharedmap_list(int argc, char *argv[], int index)
         if (rc == 0 && S_ISREG(st.st_mode)) {
             if (shr_map_open(&map, entry->d_name) == SH_OK) {
                 if (param.verbose) {
-                    printf("\t%-16s\t%9li\t\t %9li\n",
-                        entry->d_name, shr_map_count(map), st.st_size);
+                    printf("\t%-16s\t%9li\t\t %9li\t %s\n",
+                        entry->d_name, shr_map_count(map), st.st_size,
+                        shr_map_when_full(map) == SM_FAIL_WHEN_FULL ? "fail" : "evict");
                 } else {
                     printf("%s\n", entry->d_name);
                 }

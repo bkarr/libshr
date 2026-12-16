@@ -26,6 +26,13 @@ typedef struct  sm_item
     sh_vec_s *vector;           // array of vectors
 } sm_item_s;
 
+
+typedef enum
+{
+    SM_EVICT_WHEN_FULL = 0,     // at its size limit the map evicts the least recently written entries
+    SM_FAIL_WHEN_FULL           // at its size limit adds and puts fail with SH_ERR_NOMEM
+} sm_full_e;
+
 /*==============================================================================
 
     public function interface
@@ -42,6 +49,19 @@ extern sh_status_e shr_map_create(
     shr_map_s **map,            // address of map struct pointer -- not NULL
     char const * const name,	// name of map as a null terminated string -- not NULL
     size_t max_size		        // max memory size limit of map allowed which will force LRU eviction
+);
+
+
+extern sh_status_e shr_map_create_mode(
+    shr_map_s **map,            // address of map struct pointer -- not NULL
+    char const * const name,	// name of map as a null terminated string -- not NULL
+    size_t max_size,            // max memory size limit of map allowed, or 0 for none
+    sm_full_e when_full         // what an add or put does when the map is full
+);
+
+
+extern sm_full_e shr_map_when_full(
+    shr_map_s *map              // pointer to map struct -- not NULL
 );
 
 

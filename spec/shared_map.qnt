@@ -55,6 +55,10 @@
 //       thread's claim that is not yet published, and taking its pair
 //       would give one pair to two owners.
 //
+//   With EVICT false (a map without a limit, or one created to fail when
+//   full) an add or put that finds no pair, or a full bucket and no table
+//   to grow into, is refused: it returns "nomem" and changes nothing.
+//
 //   R5  Growth.  A new table is installed with a CAS on `cur`.  Each bucket
 //       of the old table is then migrated by any number of helpers:
 //         a. freeze the bucket word (no bit can change afterwards)
@@ -106,7 +110,7 @@ module shared_map {
   const VALIDATE_WORD: bool   // R3
   const HELP_FIRST: bool      // R6
   const CHECK_MISMATCH: bool  // R4b
-  const EVICT: bool           // E1, E2: evict instead of failing for lack of memory
+  const EVICT: bool           // E1, E2: evict instead of refusing for lack of memory
   const EVICT_VALIDATE: bool  // E3
 
   type Slot = { pair: int, tok: int, st: str, hk: int }   // st: E L D F
@@ -161,6 +165,7 @@ module shared_map {
     tok: int,
     hand: int,              // next bucket to scan for eviction
     evicted: int,           // ghost: evictions made
+    refused: int,           // ghost: calls refused for lack of a pair
     spec: int -> int,       // ghost: key -> value, 0 = absent
     procs: int -> Proc,
     faults: Set[str],
@@ -259,7 +264,8 @@ module shared_map {
           if (q < 0 and EVICT)
             s.upd(p, { ...base, pc: "EV0", emem: true, etry: 0, en: 0 })
           else if (q < 0)
-            s.flt(true, "out of pairs").upd(p, { ...me, pc: "end" })
+            // refused: nothing was taken, so nothing changes
+            { ...s, refused: s.refused + 1 }.finish(p, base, "nomem")
           else
             { ...s, tok: s.tok + 1,
               pairs: s.pairs.set(q, { key: k, v: valueOf(p, me.opi), free: false }) }
@@ -611,6 +617,7 @@ module shared_map {
       tok: N0 + 1,
       hand: 0,
       evicted: 0,
+      refused: 0,
       spec: KEYS.mapBy(k => {
         val at = 0.to(N0 - 1).filter(q => INIT[q] == k)
         if (at == Set()) 0 else 50 + minOf(at, 0) }),
@@ -692,6 +699,8 @@ module shared_map {
 
   // expected to be VIOLATED where eviction is possible
   val neverEvicted = s.evicted == 0
+  // expected to be VIOLATED where a refusal for lack of a pair is possible
+  val neverRefused = s.refused == 0
 
   val safety = and { noFault, noDangling, matchesSpec, uniqueKeys, noLeak }
 }
@@ -788,6 +797,16 @@ module map_nomem {
   import shared_map(
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }, { op: "get", key: 1 }]],
     CAP = 2, TABLES = 1, PAIRS = 4, INIT = [0, 1],
+    FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
+}
+
+// a map that refuses when full: no pair left until a remove frees one,
+// while a put and a get of the removed key run
+module map_fail_mem {
+  import shared_map(
+    SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "remove", key: 1 }, { op: "get", key: 2 }],
+               [{ op: "put", key: 1 }, { op: "get", key: 1 }]],
+    CAP = 3, TABLES = 1, PAIRS = 3, INIT = [0, 1],
     FREEZE_SLOTS = true, READ_THEN_DONE = true, VALIDATE_WORD = true, HELP_FIRST = true, CHECK_MISMATCH = true, EVICT = false, EVICT_VALIDATE = true).*
 }
 

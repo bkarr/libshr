@@ -466,6 +466,7 @@ All configurations below were checked exhaustively with TLC and hold:
 | `map_grow_grow`    | two growers, so migration is helped                | 53k    |
 | `map_grow_twice`   | two successive growths, one slot per bucket        | 150k   |
 | `map_nomem`        | no table left to grow into                         | 1k     |
+| `map_fail_mem`     | no pair left: an add and a put are refused until a remove frees one; gets run alongside | 401k |
 | `map_grow_3`       | two helpers and a remove of a moved key            | 23.7M  |
 | `map_grow_3put`    | two helpers and a replace of a moved key           | 46.1M  |
 
@@ -482,6 +483,12 @@ Each rule removed in turn fails, which shows the model can see its absence:
 R4b was found while writing the C: the first version of the model had no
 configuration in which a second key reused a freed pair, so the gap was
 invisible. `map_reuse` is that configuration.
+
+With `EVICT = false` (a map without a limit, or one created with
+`SM_FAIL_WHEN_FULL`) an add or put that finds no pair, or a full bucket and
+no table to grow into, is refused with `nomem` and changes nothing.
+`map_nomem` and `map_fail_mem` cover both; the witness `neverRefused` is
+violated in `map_fail_mem`, which shows a refusal is reached.
 
 Three witnesses (`neverGrown`, `neverQuiet`, `neverWithdrawn`) are expected
 to be violated; they confirm that growth completes, every call returns, and
