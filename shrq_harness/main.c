@@ -99,6 +99,7 @@ typedef struct rec
 } rec_t;
 
 static bool peek = false;
+static bool one_handle = false;     // -1: every thread uses the creator's handle
 static volatile bool workers_done = false;
 static volatile unsigned long removed_seq = 0;
 static rec_t *removals;                 // one per item removed
@@ -147,13 +148,12 @@ void *validate_producer(
     }
 
 
-#ifdef MTHRD
     shr_q_s *q = queue;
-#else
-    shr_q_s *q = NULL;
-    sh_status_e status = shr_q_open(&q, QNAME, SQ_WRITE_ONLY);
-    assert(status == SH_OK);
-#endif
+    if (!one_handle) {
+        q = NULL;
+        sh_status_e status = shr_q_open(&q, QNAME, SQ_WRITE_ONLY);
+        assert(status == SH_OK);
+    }
     assert(wait() == 0);
     ptr = (unsigned long *)malloc(msg_size);
     assert(ptr);
@@ -165,9 +165,9 @@ void *validate_producer(
     }
     free(ptr);
     AAF(&verif, total);
-    #ifndef MTHRD
+    if (!one_handle) {
         shr_q_close(&q);
-    #endif
+    }
     return NULL;
 }
 
@@ -191,13 +191,12 @@ void *validate_consumer(
     }
 
 
-#ifdef MTHRD
     shr_q_s *q = queue;
-#else
-    shr_q_s *q = NULL;
-    sh_status_e status = shr_q_open(&q, QNAME, SQ_READ_ONLY);
-    assert(status == SH_OK);
-#endif
+    if (!one_handle) {
+        q = NULL;
+        sh_status_e status = shr_q_open(&q, QNAME, SQ_READ_ONLY);
+        assert(status == SH_OK);
+    }
     assert(wait() == 0);
     for (i = 0; i < iterations; ++i) {
         sq_item_s item = {.status = SH_ERR_EMPTY};
@@ -220,9 +219,9 @@ void *validate_consumer(
         }
     }
     AAF(&output, total);
-#ifndef MTHRD
-    shr_q_close(&q);
-#endif
+    if (!one_handle) {
+        shr_q_close(&q);
+    }
     return NULL;
 }
 
@@ -231,9 +230,13 @@ void *validate_peeker(
     void *arg
 )   {
     (void)arg;
-    shr_q_s *q = NULL;
-    sh_status_e status = shr_q_open(&q, QNAME, SQ_READ_ONLY);
-    assert(status == SH_OK);
+    shr_q_s *q = queue;
+    sh_status_e status;
+    if (!one_handle) {
+        q = NULL;
+        status = shr_q_open(&q, QNAME, SQ_READ_ONLY);
+        assert(status == SH_OK);
+    }
     long repeats = 0;
     assert(wait() == 0);
     while (!workers_done) {
@@ -254,7 +257,9 @@ void *validate_peeker(
                                        .nsec = added.tv_nsec, .seq = seq };
         }
     }
-    shr_q_close(&q);
+    if (!one_handle) {
+        shr_q_close(&q);
+    }
     return NULL;
 }
 
@@ -386,15 +391,19 @@ int main(
 
     (void)remove("/dev/shm/testq");
 
-    if (argc > 1 && strcmp(argv[1], "-p") == 0) {
-        peek = true;
+    while (argc > 1 && (strcmp(argv[1], "-p") == 0 || strcmp(argv[1], "-1") == 0)) {
+        if (argv[1][1] == 'p') {
+            peek = true;
+        } else {
+            one_handle = true;
+        }
         argv[1] = argv[0];
         argv++;
         argc--;
     }
 
     if (argc < 4 || argc > 5) {
-        fprintf(stderr, "%s: [-p] <ncpus> <nthreads> <iterations> [<size>]\n",
+        fprintf(stderr, "%s: [-1] [-p] <ncpus> <nthreads> <iterations> [<size>]\n",
                 argv[0]);
         return 1;
     }
@@ -484,6 +493,11 @@ int main(
             printf("input SUM[0..%lu]=%lu output=%lu\n", input, verif, output);
             timespecsub(&end, &start, &diff);
             printf("time:  %lu.%04lu\n", diff.tv_sec, diff.tv_nsec / 100000);
+            if (verif != output) {
+                printf("FAILED: sums differ\n");
+                shr_q_destroy(&queue);
+                return 1;
+            }
             if (peek && !check_peeks()) {
                 printf("FAILED\n");
                 shr_q_destroy(&queue);

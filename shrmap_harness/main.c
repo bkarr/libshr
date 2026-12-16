@@ -79,6 +79,7 @@ static long thread_count;
 static long key_count;
 static long iterations;
 static size_t max_size;
+static bool one_handle;         // every thread uses the creator's handle
 static bool fail_full;          // the map refuses at its limit rather than evicting
 static bool scanning;           // a scanner thread runs alongside the workers
 static bool watching;           // a watcher thread follows changes alongside the workers
@@ -86,6 +87,28 @@ static long *watched;           // per key: latest token the watcher saw
 static long watch_rounds;       // its scans
 static long watch_errors;       // wrong keys or values it was returned
 static volatile int workers_done;
+static shr_map_s *shared_handle;  // -1: the one handle every thread uses
+
+
+// each thread opens its own handle, or with -1 uses the one shared handle
+static sh_status_e open_map(shr_map_s **map)
+{
+    if (shared_handle != NULL) {
+        *map = shared_handle;
+        return SH_OK;
+    }
+    return shr_map_open(map, MAPNAME);
+}
+
+
+static void close_map(shr_map_s **map)
+{
+    if (shared_handle != NULL) {
+        *map = NULL;
+        return;
+    }
+    shr_map_close(map);
+}
 static long scans;              // full scans the scanner finished
 static long scanned;            // entries it was returned
 static long scan_dups;          // entries returned more than once in one scan
@@ -156,7 +179,7 @@ static void *worker(void *arg)
     char key[32];
     char value[MAX_VALUE + 1];
 
-    if (shr_map_open(&map, MAPNAME) != SH_OK) {
+    if (open_map(&map) != SH_OK) {
         fprintf(stderr, "thread %ld: unable to open map\n", id);
         tally->errors++;
         pthread_barrier_wait(&start_line);
@@ -230,7 +253,7 @@ static void *worker(void *arg)
     }
 
     free(buffer);
-    shr_map_close(&map);
+    close_map(&map);
     return NULL;
 }
 
@@ -246,7 +269,7 @@ static void *scanner(void *arg)
     int *seen = calloc(key_count, sizeof(int));
     bool stable_checked = (max_size == 0 || fail_full);
 
-    if (seen == NULL || shr_map_open(&map, MAPNAME) != SH_OK) {
+    if (seen == NULL || open_map(&map) != SH_OK) {
         fprintf(stderr, "scanner: unable to open map\n");
         scan_errors++;
         pthread_barrier_wait(&start_line);
@@ -297,7 +320,7 @@ static void *scanner(void *arg)
 
     free(seen);
     free(buffer);
-    shr_map_close(&map);
+    close_map(&map);
     return NULL;
 }
 
@@ -314,7 +337,7 @@ static void *watcher(void *arg)
     size_t size = 0;
     struct timespec limit = { .tv_sec = 0, .tv_nsec = 20000000 };
 
-    if (shr_map_open(&map, MAPNAME) != SH_OK) {
+    if (open_map(&map) != SH_OK) {
         fprintf(stderr, "watcher: unable to open map\n");
         watch_errors++;
         pthread_barrier_wait(&start_line);
@@ -366,14 +389,16 @@ static void *watcher(void *arg)
     }
 
     free(buffer);
-    shr_map_close(&map);
+    close_map(&map);
     return NULL;
 }
 
 
 static void usage(char *name)
 {
-    printf("%s [-f] [-s] <threads> <keys> <iterations per thread> [<max size>]\n\n", name);
+    printf("%s [-1] [-f] [-s] [-w] <threads> <keys> <iterations per thread> [<max size>]\n\n", name);
+    printf("  -1            every thread uses one handle, the one that created\n");
+    printf("                the map, instead of opening its own\n");
     printf("  -f            with a max size, refuse adds and puts at the limit\n");
     printf("                instead of evicting, so inserts less removes is checked\n");
     printf("  -w            run a thread that follows changes with shr_map_changes,\n");
@@ -394,7 +419,9 @@ int main(int argc, char **argv)
 {
     char *name = argv[0];
     while (argc > 1 && argv[1][0] == '-') {
-        if (strcmp(argv[1], "-f") == 0) {
+        if (strcmp(argv[1], "-1") == 0) {
+            one_handle = true;
+        } else if (strcmp(argv[1], "-f") == 0) {
             fail_full = true;
         } else if (strcmp(argv[1], "-s") == 0) {
             scanning = true;
@@ -431,6 +458,9 @@ int main(int argc, char **argv)
             fail_full ? SM_FAIL_WHEN_FULL : SM_EVICT_WHEN_FULL) != SH_OK) {
         fprintf(stderr, "%s: unable to create map\n", name);
         return 1;
+    }
+    if (one_handle) {
+        shared_handle = map;
     }
 
     long preloaded = 0;

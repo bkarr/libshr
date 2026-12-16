@@ -1951,7 +1951,8 @@ extern sh_status_e shr_q_open(
     shr_q_close -- close shared memory queue
 
     Closes shared queue and releases associated memory.  The pointer to the
-    queue instance will be NULL on return.
+    queue instance will be NULL on return.  If threads share the handle, call
+    it only after every other thread has finished with it.
 
     returns sh_status_e:
 
@@ -1984,6 +1985,8 @@ extern sh_status_e shr_q_close(
     Unlink shared queue and releases associated memory and resources.  The
     pointer to the queue instance will be NULL on return. Shared queue will not
     be available or usable to other processes.
+    If threads share the handle, call it only after every other thread has
+    finished with it.
 
     returns sh_status_e:
 

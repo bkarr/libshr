@@ -10,6 +10,14 @@ extern "C" {
 #include <time.h>
 #include <shared.h>
 
+/*
+    A handle may be used by any number of threads at once.  Close or destroy it
+    only after every other thread has finished with it, and give each thread
+    its own buffers.  While a thread is blocked in a wait, the handle keeps the
+    old mappings it made as the shared memory grew (see README.md, "Threads and
+    handles").
+*/
+
 typedef struct shr_map shr_map_s;
 
 

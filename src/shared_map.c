@@ -673,14 +673,42 @@ static bool release_deferred(
 }
 
 
+/*
+    hold_extents -- keeps this handle's extents mapped until drop_extents
+
+    Every read through map->current needs it, even of one header word: when
+    threads share a handle, another thread can grow the map and, if it finds
+    no other call on the handle, unmap the extent this thread just read from
+    map->current.
+*/
+static inline void hold_extents(
+
+    shr_map_s *map      // pointer to map
+
+)   {
+
+    ( void ) AFA( &map->accessors, 1 );
+    ORDER_READS();      // see guard_q_memory in shared_q.c
+}
+
+
+static inline void drop_extents(
+
+    shr_map_s *map      // pointer to map
+
+)   {
+
+    ( void ) AFS( &map->accessors, 1 );
+}
+
+
 static void guard_map_memory(
 
     shr_map_s *map      // pointer to map
 
 )   {
 
-    ( void ) AFA( &map->accessors, 1 );   // protect extents
-    ORDER_READS();      // see guard_q_memory in shared_q.c
+    hold_extents( map );
     ( void ) AFA( (atomictype*) &map->current->array[ ACCESSORS ], 1 );
 }
 
@@ -719,7 +747,7 @@ static void unguard_map_memory(
     }
 
     release_prev_extents( (shr_base_s*) map );
-    ( void ) AFS( &map->accessors, 1 );
+    drop_extents( map );
 }
 
 
@@ -3092,12 +3120,13 @@ extern sm_item_s shr_map_delete(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
-    if ( map->current->array[ COUNT ] == 0 ) {
+    guard_map_memory( map );
 
+    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
+
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_EMPTY };
     }
-
-    guard_map_memory( map );
 
     sm_item_s result = hash_delete( map, key, klength, buffer, buff_size, token );
 
@@ -3112,6 +3141,8 @@ extern sm_item_s shr_map_delete(
     Unlink shared map and releases associated memory and resources.  The
     pointer to the map instance will be NULL on return. Shared map will not
     be available or usable to other processes.
+    If threads share the handle, call it only after every other thread has
+    finished with it.
 
     returns sh_status_e:
 
@@ -3207,7 +3238,8 @@ extern sh_status_e shr_map_open(
     shr_map_close -- close shared memory map
 
     Closes shared map and releases associated memory.  The pointer to the
-    map instance will be NULL on return.
+    map instance will be NULL on return.  If threads share the handle, call
+    it only after every other thread has finished with it.
 
     returns sh_status_e:
 
@@ -3424,12 +3456,13 @@ extern sm_item_s shr_map_get(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
-    if ( map->current->array[ COUNT ] == 0 ) {
+    guard_map_memory( map );
 
+    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
+
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_EMPTY };
     }
-
-    guard_map_memory( map );
 
     sm_item_s result = hash_find( map, key, klength, buffer, buff_size );
 
@@ -3492,13 +3525,14 @@ extern sm_item_s shr_map_scan(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
+    guard_map_memory( map );
+
     if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
 
+        unguard_map_memory( map );
         *cursor = 0;
         return (sm_item_s) { .status = SH_ERR_EMPTY };
     }
-
-    guard_map_memory( map );
 
     sm_item_s result = map_scan( map, cursor, prefix, plength, after_token, flags,
                                  buffer, buff_size );
@@ -3529,7 +3563,10 @@ extern long shr_map_changes(
         return -1;
     }
 
-    return __atomic_load_n( change_word( map ), __ATOMIC_ACQUIRE ) >> 1;
+    hold_extents( map );
+    long changes = __atomic_load_n( change_word( map ), __ATOMIC_ACQUIRE ) >> 1;
+    drop_extents( map );
+    return changes;
 }
 
 
@@ -3568,7 +3605,9 @@ extern long shr_map_mark(
         return -1;
     }
 
+    hold_extents( map );
     long mark = ALOAD( &map->current->array[ TOKEN_MARK ] );
+    drop_extents( map );
     return mark > 0 ? mark - 1 : 0;
 }
 
@@ -3613,7 +3652,7 @@ extern sh_status_e shr_map_wait(
     // keep this handle's extents mapped while asleep, but not the map-wide
     // count of calls in progress, which would hold back the mark and the
     // release of retired indexes
-    ( void ) AFA( &map->accessors, 1 );
+    hold_extents( map );
     uint32_t *word = change_word( map );
     uint32_t want = (uint32_t) seen << 1;
     sh_status_e status = SH_OK;
@@ -3658,7 +3697,7 @@ extern sh_status_e shr_map_wait(
         }
     }
 
-    ( void ) AFS( &map->accessors, 1 );
+    drop_extents( map );
     return status;
 }
 
@@ -3685,7 +3724,9 @@ extern sh_status_e shr_map_wake(
         return SH_ERR_ARG;
     }
 
+    hold_extents( map );
     note_change( map );
+    drop_extents( map );
     return SH_OK;
 }
 
@@ -3731,12 +3772,13 @@ extern sm_item_s shr_map_get_select(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
-    if ( map->current->array[ COUNT ] == 0 ) {
+    guard_map_memory( map );
 
+    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
+
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_EMPTY };
     }
-
-    guard_map_memory( map );
 
     sm_item_s result = hash_select_value( map, key, klength, ordinal, offset, length, buffer, buff_size );
 
@@ -3782,12 +3824,13 @@ extern sm_item_s shr_map_get_attr(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
-    if ( map->current->array[ COUNT ] == 0 ) {
+    guard_map_memory( map );
 
+    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
+
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_EMPTY };
     }
-
-    guard_map_memory( map );
 
     sm_item_s result = hash_value_attr( map, key, klength, buffer, buff_size );
 
@@ -4106,12 +4149,13 @@ extern sm_item_s shr_map_remove(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
-    if ( map->current->array[ COUNT ] == 0 ) {
+    guard_map_memory( map );
 
+    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
+
+        unguard_map_memory( map );
         return (sm_item_s) { .status = SH_ERR_EMPTY };
     }
-
-    guard_map_memory( map );
 
     sm_item_s result = hash_remove( map, key, klength, buffer, buff_size );
 

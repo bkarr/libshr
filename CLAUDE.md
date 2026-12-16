@@ -73,7 +73,7 @@ cd shrq_harness
 # Example: 4 writers, 4 readers, 530000 iterations each
 ./shrq_harness 8 1 530000
 ```
-The harness validates correct ordering by summing integer values and reports throughput. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
+The harness validates correct ordering by summing integer values, prints `FAILED` and exits non-zero if the sums differ, and reports throughput. With `-1` every thread uses the creating handle instead of opening its own. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
 
 ```bash
 cd shrmap_harness
@@ -84,6 +84,7 @@ cd shrmap_harness
 ./shrmap_harness -f 8 20000 200000 4194304   # 4 MB limit, refuses when full
 ./shrmap_harness -s 8 20000 200000        # plus a thread that scans repeatedly
 ./shrmap_harness -w 8 2000 200000         # plus a thread that follows changes
+./shrmap_harness -1 -s -w 8 20000 200000  # every thread on one shared handle
 ```
 Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict, but kept with `-f`, which creates the map with `SM_FAIL_WHEN_FULL`). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure. With `-s`, every tenth key is added first and never removed, and a scanner thread runs full scans until the workers finish; each scan must return all of those keys (not checked when the map evicts) and only valid values. With `-w`, a watcher thread runs the feed loop (changes, mark, scan after the last mark, wait); at the end it must hold the latest token of every key in the map. With `ID_CNTR` in place of the mark this fails in about 2 runs in 5.
 
@@ -140,6 +141,13 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Notification (`spec/map_notify_wm.qnt`): every change bumps the change count after its DWCAS has taken effect (in `map_store` after a publish or a replace, and in `retire_entry` for remove, delete and both evictions), and makes the futex wake call only if a waiter set the asleep bit. A waiter sets the bit with a CAS and sleeps on that exact value, so a change between its check and its sleep cannot be lost; while asleep it holds the handle's extent count but not the map-wide count of calls in progress. A writer draws its token before it publishes, so `ID_CNTR` is not a safe `after_token`: the call that ends alone reads `ID_CNTR` before its `AFS` and raises the token mark to it. The mark lags under constant overlapping calls or after a process dies inside a call; scans then return more, never less
 - Eviction (size-limited maps only): scan buckets from a shared hand, prefer entries of the request's size class or the two above, evict the lowest token (least recently written) of a small sample, and give its block straight to the evicting thread. A full bucket that cannot grow evicts its own lowest token. A map without a limit, or one created with `SM_FAIL_WHEN_FULL`, returns `SH_ERR_NOMEM` instead (the model's `EVICT = false`); a fail-when-full map grows its index whenever a bucket is full, without the `growth_pays` test
 - Pairs and index segments come from `alloc_exact_data`, which splits a larger free block and returns the remainder to the free lists. Blocks are never merged, so a limited map that has filled with small values cannot later store large ones
+
+**Threads and handles**:
+- A handle may be shared by any number of threads (README "Threads and handles"). Its only mutable fields are `current`, `prev`, `accessors` and `releasing`; everything else is set at open. `spec/extent_wm.qnt` models threads sharing a handle
+- Every read through `->current`, even of one header word, must be inside a guard (`guard_q_memory`, `guard_map_memory`, or the map's handle-only `hold_extents` / `drop_extents`): another thread on the same handle can grow the object and unmap the extent just read from `current` when it finds no other call on the handle. The map's empty-map checks and `shr_map_changes` / `mark` / `wake` once read it unguarded
+- Close and destroy must come after every other thread has finished with the handle; nothing counts them
+- Blocked calls (`shr_q_*_wait`, `shr_map_wait`) keep the handle's `accessors` raised, so the handle releases no old extents until they return
+- Both harnesses take `-1` (one shared handle); a missing guard on a single load is too narrow for them to hit
 
 **Memory Model**:
 - Lock-free operations use CAS (Compare-And-Swap) and DWCAS (Double-Word CAS)

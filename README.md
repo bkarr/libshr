@@ -88,6 +88,25 @@ shared_map
 tests and multi-threaded stress tests pass on x86_64. It has not yet been run
 on ARM64, and its memory layout may still change
 
+#### Threads and handles
+A queue or map handle (`shr_q_s *`, `shr_map_s *`) may be used by any number
+of threads at once, or each thread may open its own; both work the same way.
+- Close or destroy a handle only after every other thread has finished with
+it. Nothing counts the threads using a handle, so a call still running on it
+uses freed memory.
+- Buffers passed to a call (`void **buffer, size_t *buff_size`) belong to the
+calling thread. Two threads must not share one.
+- A handle unmaps the old mappings it made as the shared memory grew only when
+a call on it ends with no other call in progress on that handle. A thread
+blocked in `shr_q_remove_wait`, `shr_q_add_wait`, their timed forms, or
+`shr_map_wait` counts as a call in progress, so while one waits, the handle
+keeps every mapping made since the wait began. This uses address space only,
+and they are released after it returns. A handle that is never idle keeps them
+the same way. Threads with their own handles do not hold back each other's.
+- The signals of `shr_q_listen`, `shr_q_monitor` and `shr_q_call` are sent to
+the process, and the system delivers each one to any thread that does not
+block it.
+
 #### Known limits of shared_map
 - No zero copy access to values
 - A map with a memory limit that has filled with small values cannot later
@@ -140,6 +159,13 @@ the queue at about 3.6 million items per second (three runs of the long test
 above took 5.6 to 6.0 seconds for 21.2 million items).  A single writer and
 reader pass about 2.4 million items per second.
 
+The harness checks that the sum of the values read equals the sum of the values
+written, and prints `FAILED` and exits non-zero if not.  With `-1` every thread
+uses the one handle that created the queue instead of opening its own.  With
+`-p` another thread reads the oldest item with `shr_q_head` throughout; every
+item it saw must be one that was removed, with the same added time, and not
+removed before the read began.
+
 Stress test of shared_map:
 
     ~/libshr $ cd shrmap_harness
@@ -169,7 +195,8 @@ scans the map over and over while the others work; each scan must return
 every one of those keys (unless the map evicts), and every value it returns is
 checked.  With `-w` a thread follows the map with `shr_map_changes`,
 `shr_map_mark`, `shr_map_scan` and `shr_map_wait`, and at the end must hold
-the latest version of every key.
+the latest version of every key.  With `-1` every thread uses the one handle
+that created the map instead of opening its own.
 
 On the same laptop 8 threads make about 6 million calls per second on a map of
 a few thousand keys, and 4 to 5 million while filling a map of 100,000 keys
