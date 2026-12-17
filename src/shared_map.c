@@ -161,6 +161,7 @@ struct shr_map
     BASEFIELDS;
     uint32_t seed;
     bool fail_full;         // copy of FAIL_WHEN_FULL, which never changes
+    bool read_only;         // opened with SM_READ_ONLY: calls that change the map fail
 
 };
 
@@ -3120,6 +3121,11 @@ extern sm_item_s shr_map_delete(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
+    }
+
     guard_map_memory( map );
 
     if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
@@ -3149,6 +3155,7 @@ extern sm_item_s shr_map_delete(
     SH_OK       on success
     SH_ERR_ARG  if pointer to map struct is NULL
     SH_ERR_SYS  if an error occurs releasing associated resources
+    SH_ERR_ACCESS  the handle was opened with SM_READ_ONLY
 */
 extern sh_status_e shr_map_destroy(
 
@@ -3159,6 +3166,11 @@ extern sh_status_e shr_map_destroy(
     if ( map == NULL || *map == NULL ) {
 
         return SH_ERR_ARG;
+    }
+
+    if ( (*map)->read_only ) {
+
+        return SH_ERR_ACCESS;
     }
 
     release_prev_extents( (shr_base_s*) *map );
@@ -3173,10 +3185,19 @@ extern sh_status_e shr_map_destroy(
 
 
 /*
-    shr_map_open -- open shared memory map for modification using name
+    shr_map_open_mode -- open shared memory map using name
 
     Opens shared map using name to mmap shared memory.  The map must already
-    exist before it is opened.  
+    exist before it is opened.
+
+    With SM_READ_ONLY, the calls that change the map (add, put, update,
+    remove, delete, their vector forms, and destroy) fail with SH_ERR_ACCESS
+    on this handle; reads, scans, shr_map_changes, shr_map_mark,
+    shr_map_wait and shr_map_wake work as usual.  The mode belongs to the
+    handle and is advisory: the memory is still mapped for writing, since a
+    read raises and lowers a shared count of calls in progress, and any
+    process allowed to open the map can open it for writing instead.  It
+    guards against mistakes, not against a hostile process.
 
     returns sh_status_e:
 
@@ -3189,14 +3210,16 @@ extern sh_status_e shr_map_destroy(
     SH_ERR_STATE    if incompatible implementation
     SH_ERR_SYS      if system call returns an error
 */
-extern sh_status_e shr_map_open(
+extern sh_status_e shr_map_open_mode(
 
     shr_map_s **map,        // address of map struct pointer -- not NULL
-    char const * const name	// name of map as a null terminated string -- not NULL
+    char const * const name,// name of map as a null terminated string -- not NULL
+    sm_open_e mode          // SM_READ_WRITE or SM_READ_ONLY
 
 )   {
 
-    if ( map == NULL || name == NULL ) {
+    if ( map == NULL || name == NULL ||
+         ( mode != SM_READ_WRITE && mode != SM_READ_ONLY ) ) {
 
         return SH_ERR_ARG;
     }
@@ -3229,8 +3252,38 @@ extern sh_status_e shr_map_open(
     
     (*map)->seed = (uint32_t) (*map)->current->array[ SEED ];
     (*map)->fail_full = ( (*map)->current->array[ SEED ] & FAIL_WHEN_FULL ) != 0;
+    (*map)->read_only = ( mode == SM_READ_ONLY );
 
     return SH_OK;
+}
+
+
+/*
+    shr_map_open -- open shared memory map for modification using name
+
+    The same as shr_map_open_mode with SM_READ_WRITE.
+*/
+extern sh_status_e shr_map_open(
+
+    shr_map_s **map,        // address of map struct pointer -- not NULL
+    char const * const name	// name of map as a null terminated string -- not NULL
+
+)   {
+
+    return shr_map_open_mode( map, name, SM_READ_WRITE );
+}
+
+
+/*
+    shr_map_is_read_only -- returns true if the handle was opened with SM_READ_ONLY
+*/
+extern bool shr_map_is_read_only(
+
+    shr_map_s *map              // pointer to map struct -- not NULL
+
+)   {
+
+    return map != NULL && map->read_only;
 }
 
 
@@ -3280,6 +3333,7 @@ extern sh_status_e shr_map_close(
                         pointer is NULL, or if buffer is not NULL and buff_size is 0
 	SH_ERR_NOMEM	    failed memory allocation
     SH_ERR_CONFLICT     if key/value pair already exists in map
+    SH_ERR_ACCESS       the handle was opened with SM_READ_ONLY
 */
 extern sm_item_s shr_map_add(
 
@@ -3303,6 +3357,11 @@ extern sm_item_s shr_map_add(
          ( *buffer != NULL && *buff_size == 0 ) ) {
 
         return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_map_memory( map );
@@ -3341,6 +3400,7 @@ extern sm_item_s shr_map_add(
                         pointer is NULL, or if buffer is not NULL and buff_size is 0
 	SH_ERR_NOMEM	    failed memory allocation
     SH_ERR_CONFLICT     if key/value pair already exists in map
+    SH_ERR_ACCESS       the handle was opened with SM_READ_ONLY
 */
 extern sm_item_s shr_map_addv(
 
@@ -3365,6 +3425,11 @@ extern sm_item_s shr_map_addv(
          ( *buffer != NULL && *buff_size == 0 ) ) {
 
         return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_map_memory( map );
@@ -3853,6 +3918,7 @@ extern sm_item_s shr_map_get_attr(
                     or value length equals 0, or if buffer address or buff_size
                     pointer is NULL, or if buffer is not NULL and buff_size is 0
 	SH_ERR_NOMEM	failed memory allocation
+    SH_ERR_ACCESS   the handle was opened with SM_READ_ONLY
 */
 extern sm_item_s shr_map_put(
 
@@ -3876,6 +3942,11 @@ extern sm_item_s shr_map_put(
          ( *buffer != NULL && *buff_size == 0 ) ) {
 
         return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_map_memory( map );
@@ -3915,6 +3986,7 @@ extern sm_item_s shr_map_put(
                     or value length equals 0, or if buffer address or buff_size
                     pointer is NULL, or if buffer is not NULL and buff_size is 0
 	SH_ERR_NOMEM	failed memory allocation
+    SH_ERR_ACCESS   the handle was opened with SM_READ_ONLY
 */
 extern sm_item_s shr_map_putv(
 
@@ -3939,6 +4011,11 @@ extern sm_item_s shr_map_putv(
          ( *buffer != NULL && *buff_size == 0 ) ) {
 
         return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_map_memory( map );
@@ -3989,6 +4066,7 @@ extern sm_item_s shr_map_putv(
 	SH_ERR_NOMEM	    failed memory allocation
     SH_ERR_NO_MATCH     no value found that matches key 
     SH_ERR_CONFLICT     if key/value pair state does not match state token
+    SH_ERR_ACCESS       the handle was opened with SM_READ_ONLY
 */
 extern sm_item_s shr_map_update(
 
@@ -4014,6 +4092,11 @@ extern sm_item_s shr_map_update(
          token == 0 ) {
 
         return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_map_memory( map );
@@ -4054,6 +4137,7 @@ extern sm_item_s shr_map_update(
 	SH_ERR_NOMEM	    failed memory allocation
     SH_ERR_NO_MATCH     no value found that matches key 
     SH_ERR_CONFLICT     if key/value pair state does not match state token
+    SH_ERR_ACCESS       the handle was opened with SM_READ_ONLY
 */
 extern sm_item_s shr_map_updatev(
 
@@ -4080,6 +4164,11 @@ extern sm_item_s shr_map_updatev(
          token == 0 ) {
 
         return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_map_memory( map );
@@ -4128,6 +4217,7 @@ extern sm_item_s shr_map_updatev(
                         to buff_size is NULL, or if buffer pointer is not NULL and buff_size is 0
     SH_ERR_EMPTY        no items in map
     SH_ERR_NO_MATCH     no value found that matches key 
+    SH_ERR_ACCESS       the handle was opened with SM_READ_ONLY
 */
 extern sm_item_s shr_map_remove(
 
@@ -4147,6 +4237,11 @@ extern sm_item_s shr_map_remove(
         ( *buffer != NULL && *buff_size == 0 ) ) {
 
         return (sm_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( map->read_only ) {
+
+        return (sm_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_map_memory( map );

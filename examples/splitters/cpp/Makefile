@@ -4,7 +4,7 @@ SHELL = /bin/sh
 
 CC = g++
 EXE = cppsplitter
-LIB = -L../../../lib -static -lshr -lrt -lpthread
+LIB = -L../../../lib -static -lshr -lrt -lpthread -latomic
 
 CFLAGS = -I../../../include -g3 -O1 -pedantic -Wall -o $(EXE)
 

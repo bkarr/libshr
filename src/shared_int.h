@@ -283,6 +283,23 @@ static inline char DWCAS(
     #define ORDER_READS() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #endif
 
+/*
+ * ASTORE is a release store of one word: a thread that reads it with an
+ * ordered load sees every store this thread made before it.  A run of them
+ * becomes visible in program order.
+ * x86_64: an ordinary MOV
+ * ARM64:  STLR
+ */
+#define ASTORE(mem, v) __atomic_store_n( (atomictype*) (mem), (v), __ATOMIC_RELEASE )
+
+/*
+ * FULL_FENCE orders every earlier load and store before every later one,
+ * including a store before a later load, which acquire and release do not.
+ * x86_64: MFENCE
+ * ARM64:  DMB ISH
+ */
+#define FULL_FENCE() __atomic_thread_fence( __ATOMIC_SEQ_CST )
+
 
 extern sh_status_e convert_to_status(
     int err                 // errno value

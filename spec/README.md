@@ -876,7 +876,8 @@ its own entry word, and a scan reads every entry word once.
 ## Skiplist (proposed protocol)
 
 `shared_skiplist.qnt` is a design model for a lock-free skiplist in shared
-memory, written before any C. Nothing in `src/` implements it yet. The rules
+memory, written before any C. `src/shared_skiplist.c` implements it, and repeats
+the rules above its private functions. The rules
 (S1 to S7 for the structure, V1 to V4 for values and `put`, K1 and K2 for
 keys) are listed at the top of the file. In short:
 

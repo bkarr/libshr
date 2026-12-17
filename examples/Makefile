@@ -3,21 +3,15 @@ SHELL = /bin/sh
 SUBDIRS		= connectors splitters
 
 all:
-	@set -e
 	@for i in $(SUBDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE); \
-		cd ..; \
+		$(MAKE) -C $$i || exit 1; \
 	done
 
 clean:
-	@set -e
 	@for i in $(SUBDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) clean; \
-		cd ..; \
+		$(MAKE) -C $$i clean || exit 1; \
 	done
 
 

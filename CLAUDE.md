@@ -6,10 +6,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.19.0 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
+Version: 0.20.0 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
 License: MIT
 
 The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
+
+The third is `shared_skiplist`, a lock-free skiplist of key/value pairs kept in key order, which is also a priority queue (pop either end). It is in the same libraries, with its header `include/shared_skiplist.h`. It implements the protocol checked in `spec/shared_skiplist*.qnt`.
 
 ## Build Commands
 
@@ -23,7 +25,7 @@ make check
 # Build and install library and utilities
 sudo make install
 
-# Build examples (C++ and D language)
+# Build examples (C++)
 make examples
 
 # Clean build artifacts
@@ -46,6 +48,8 @@ The build system creates:
 - `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness for the queue
 - `sharedmap/sharedmap` - command-line map utility (create, with `-f` for fail-when-full; destroy, list, add, put, get, remove, update, delete, attr, select, load, dump, whose output `load` reads back, and watch, which prints changes as they happen)
 - `shrmap_harness/shrmap_harness` - multi-threaded stress test harness for the map
+- `sharedsl/sharedsl` - command-line skiplist utility (create, with an optional limit and `low`, `high` or `fail`; destroy, list, add, put, get, remove, next, pop, load, and dump in key order over an optional range, whose output `load` reads back)
+- `shrsl_harness/shrsl_harness` - multi-threaded stress test harness for the skiplist
 
 ## Testing
 
@@ -58,12 +62,14 @@ cd src && make checkq64      # Queue tests only
 cd src && make checkint64    # Internal memory tests only
 cd src && make checkshr64    # Shared memory tests only
 cd src && make checkmap64    # Map tests only
+cd src && make checksl64     # Skiplist tests only
 ```
 Tests are located in `src/test/`:
 - `test_internal.c` - Tests internal memory allocation functions
 - `test_shared.c` - Tests base shared memory operations
 - `test_shrq.c` - Tests shared queue operations
 - `test_shrmap.c` - Tests shared map operations (single-threaded; its last test creates a map with a 4096 byte limit and depends on exactly 20 entries fitting, so it is sensitive to the size of the map header)
+- `test_shrsl.c` - Tests skiplist operations (single-threaded: order, short and long keys, walks, pops, fail-when-full, eviction at both ends and admission)
 
 ### Performance/Stress Testing
 ```bash
@@ -88,6 +94,18 @@ cd shrmap_harness
 ```
 Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict, but kept with `-f`, which creates the map with `SM_FAIL_WHEN_FULL`). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure. With `-s`, every tenth key is added first and never removed, and a scanner thread runs full scans until the workers finish; each scan must return all of those keys (not checked when the map evicts) and only valid values. With `-w`, a watcher thread runs the feed loop (changes, mark, scan after the last mark, wait); at the end it must hold the latest token of every key in the map. With `ID_CNTR` in place of the mark this fails in about 2 runs in 5.
 
+```bash
+cd shrsl_harness
+./shrsl_harness 8 2000 200000             # unlimited skiplist
+./shrsl_harness -p 8 2000 200000          # threads also pop either end
+./shrsl_harness -s 8 20000 200000         # plus a thread that walks in order repeatedly
+./shrsl_harness 8 20000 200000 1048576    # 1 MB limit, evicts the smallest keys
+./shrsl_harness -h -p 8 20000 200000 1048576  # evicts the largest keys
+./shrsl_harness -f 8 20000 200000 1048576 # refuses when full
+./shrsl_harness -1 -s 8 20000 200000      # every thread on one shared handle
+```
+The same checks as the map harness, plus a walk in order with `shr_sl_next` that must agree with the gets and the count and return keys in increasing order. Keys are `key-%08ld`, so most share their 8 byte prefix and every comparison reads the pair (K1). A put counts as an insert when it returns no old value. With a limit, `SH_ERR_LIMIT` (admission, E3) is counted as refused, not a failure. With one rule removed at a time (scratch copies, not kept), it fails or hangs for V2, V3, S3's link re-read, S7, S1, S6 and K2; it does not catch S3's token re-read, K1 or S5, whose windows are a few instructions wide.
+
 ## Architecture
 
 ### Core Components
@@ -104,6 +122,7 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Hash map with arbitrary-sized keys and values, vector values with per-field types, and an optional size limit with eviction, or with refusal (`shr_map_create_mode` with `SM_FAIL_WHEN_FULL`)
 - Operations: `add` (fail if present), `put` (insert or replace), `update` / `delete` (conditional on a state token), `remove`, `get`, `scan` (one entry per call with a cursor, optionally by key prefix, by token, or keys only; returns the key in `item.key` / `item.klength`), `get_select` (part of one field), `get_attr` (field types and lengths), each with a vector form where it applies
 - Every value returned is a copy in the caller's buffer; there is no zero-copy access (see below for why)
+- Read-only handles: `shr_map_open_mode` with `SM_READ_ONLY` sets `read_only` in the handle, and add, addv, put, putv, update, updatev, remove, delete and destroy return `SH_ERR_ACCESS` on it, before any guard. Reads, scans, `changes`, `mark`, `wait` and `wake` (which changes no entry) are allowed. Advisory only: the memory stays mapped `PROT_WRITE`, since a get raises and lowers the calls-in-progress count, and a true `PROT_READ` handle would need another way to keep retired indexes from being freed under it
 - Change notification: `shr_map_changes` (a count of changes), `shr_map_wait` (sleep until it differs, with an optional relative timeout), `shr_map_wake` (count a change without making one, to release waiters) and `shr_map_mark` (a token below every entry not yet published, the `after_token` for the next scan); the feed loop is documented above `shr_map_mark`. Always on: the harness showed no measurable cost
 - All of the above are lock-free except `shr_map_wait`, which sleeps by design. A get writes to shared memory only to raise and lower the count of calls in progress (and, when that count shows it is alone, to free retired indexes and raise the token mark)
 
@@ -112,6 +131,13 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Lock-free memory allocation with bucket-based free lists
 - Dynamic expansion without locks: `expand` grows the file with `posix_fallocate` (grow-only) and each handle maps a new extent. Growth is geometric, by at least 1/8 of the current size (`GROWTH_SHIFT`), cut back to the size limit if there is one, and falls back to just the pages needed if the larger size cannot be allocated. The file is grown before the size is put in `EXPAND_SIZE` (see `spec/extent.qnt`)
 - Extent-based memory tracking (linked list of mmapped regions)
+
+**shared_skiplist** (`src/shared_skiplist.c`, `include/shared_skiplist.h`)
+- Ordered map: keys are byte strings, ordered by `memcmp`, a shorter key before a longer one it starts; values are copied to the caller's buffer
+- Operations: `add` (`SH_ERR_CONFLICT` if present), `put` (returns the value replaced, `value` NULL if inserted), `get`, `remove` (returns the value), `next` (the first key after or at a key, optionally keys only), `pop` (smallest or largest), `count`
+- Size limit with `SL_EVICT_LOW` / `SL_EVICT_HIGH` (evict that end; a key worse than the end is refused with `SH_ERR_LIMIT`) or `SL_FAIL_WHEN_FULL` (`SH_ERR_NOMEM`)
+- Read-only handles as for the map: `shr_sl_open_mode` with `SL_READ_ONLY`; add, put, remove, pop and destroy return `SH_ERR_ACCESS`. Advisory only
+- All lock-free; no notification, vectors or tokens-conditional updates yet
 
 **shared utilities** (`src/shared.c`, `include/shared.h`)
 - Status codes and type enumerations
@@ -142,12 +168,25 @@ Threads share one key set and add, put, remove and get at random. Values are der
 - Eviction (size-limited maps only): scan buckets from a shared hand, prefer entries of the request's size class or the two above, evict the lowest token (least recently written) of a small sample, and give its block straight to the evicting thread. A full bucket that cannot grow evicts its own lowest token. A map without a limit, or one created with `SM_FAIL_WHEN_FULL`, returns `SH_ERR_NOMEM` instead (the model's `EVICT = false`); a fail-when-full map grows its index whenever a bucket is full, without the `growth_pays` test
 - Pairs and index segments come from `alloc_exact_data`, which splits a larger free block and returns the remainder to the free lists. Blocks are never merged, so a limited map that has filled with small values cannot later store large ones
 
+**Skiplist Layout** (layout version 1, `SLVERSION`):
+- Header slots after `BASE`: head tower, mode (`sl_full_e`), then one free list head (top, counter) per tower height 1..`MAXH` (16)
+- A node: free list next and counter (the allocator words, never read by a search), token, height (fixed for the life of the block), count of shares, key prefix (first 8 bytes big-endian, zero padded, so prefixes order as keys do), value word (pair | dead flag, token), then one link per level (successor | mark, stamp). Nodes are allocated with `alloc_exact_data` and never returned to it; a freed node goes on the free list for its height (type-stable). The head is a node of `MAXH` levels with token fixed and never freed
+- A pair: allocated size, value length, key length, spare, key, value. Freed with its node (K2), or by the put that replaced it
+- Heights are 1 + ctz(hash)/2 (probability 1/4 per level), hashed from `ID_CNTR` and the pair slot
+
+**Skiplist Protocol** (rules S1-S7, K1-K2, V1-V4, E1-E3, R1 in `spec/shared_skiplist.qnt`, repeated above the private functions in `shared_skiplist.c`):
+- Every link write takes a new stamp from `ID_CNTR`; every link CAS expects an unmarked word. Remove sets the dead flag in the value word (the removal), marks levels top down, full fence, then a cleanup search that seeks the node (`target.tgt`); the inserter links level 0, then upper levels, full fence, then a cleanup search if its level 0 is marked. Count 2: whoever releases last frees node and pair
+- `walk` re-reads pred's link and token after reading curr (token, prefix or K1 key, link), and restarts from the head on any difference or on a marked pred link; it unlinks marked nodes it passes
+- Reuse (`init_node`) is a run of `ASTORE`s: token, prefix, value word high then low, count, each link high then low. Every load of skiplist state is an `ALOAD`; copies are bracketed by `ORDER_READS()`
+- Eviction is a pop of the evicted end (`take_end`); the evicting thread keeps the node its release freed (any height) and reuses the victim's pair block if large enough, up to `EVICT_TRIES` (8) evictions per call
+- `next` restarts from the head for the same target (R1); a dead node is passed by continuing along level 0 from it
+
 **Threads and handles**:
 - A handle may be shared by any number of threads (README "Threads and handles"). Its only mutable fields are `current`, `prev`, `accessors` and `releasing`; everything else is set at open. `spec/extent_wm.qnt` models threads sharing a handle
-- Every read through `->current`, even of one header word, must be inside a guard (`guard_q_memory`, `guard_map_memory`, or the map's handle-only `hold_extents` / `drop_extents`): another thread on the same handle can grow the object and unmap the extent just read from `current` when it finds no other call on the handle. The map's empty-map checks and `shr_map_changes` / `mark` / `wake` once read it unguarded
+- Every read through `->current`, even of one header word, must be inside a guard (`guard_q_memory`, `guard_map_memory`, `guard_sl_memory`, or the map's handle-only `hold_extents` / `drop_extents`): another thread on the same handle can grow the object and unmap the extent just read from `current` when it finds no other call on the handle. The map's empty-map checks and `shr_map_changes` / `mark` / `wake` once read it unguarded
 - Close and destroy must come after every other thread has finished with the handle; nothing counts them
 - Blocked calls (`shr_q_*_wait`, `shr_map_wait`) keep the handle's `accessors` raised, so the handle releases no old extents until they return
-- Both harnesses take `-1` (one shared handle); a missing guard on a single load is too narrow for them to hit
+- All three harnesses take `-1` (one shared handle); a missing guard on a single load is too narrow for them to hit
 
 **Memory Model**:
 - Lock-free operations use CAS (Compare-And-Swap) and DWCAS (Double-Word CAS)
@@ -171,9 +210,11 @@ Makefile              # Top-level: iterates through subdirs
 ├── lib/Makefile      # Creates libshr.a and libshr.so from objects
 ├── sharedq/Makefile  # Builds queue CLI utility
 ├── sharedmap/Makefile  # Builds map CLI utility
+├── sharedsl/Makefile   # Builds skiplist CLI utility
 ├── shrq_harness/Makefile  # Builds queue test harness
 ├── shrmap_harness/Makefile  # Builds map test harness
-└── examples/Makefile # Builds C++ and D examples
+├── shrsl_harness/Makefile  # Builds skiplist test harness
+└── examples/Makefile # Builds the C++ examples
 ```
 
 Common flags: `-std=gnu11 -pedantic -Wall -fPIC`, plus architecture flags from `src/Makefile` (`-mcx16` on x86_64, `-march` / `-mcpu` on ARM64)
@@ -214,7 +255,7 @@ The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is corr
 
 ## Formal Models
 
-`spec/` holds Quint models, described in `spec/README.md` with their results: the queue (`shared_q.qnt`), the queue under ARM weak memory (`weak_mem.qnt`, with node reuse through the free list and the LIFO stack `queue_reuse_wm.qnt`, and reading the head item's time and id while removes reuse its data slot `queue_head_wm.qnt`), the bucket allocator (`data_alloc.qnt`), extent growth (`extent.qnt`, and under ARM weak memory `extent_wm.qnt`), the map protocol including growth and eviction (`shared_map.qnt`), the map under ARM weak memory (`shared_map_wm.qnt`, its deferred release of retired indexes in `map_defer_wm.qnt`, and change notification with the token mark in `map_notify_wm.qnt`), the splitting allocator (`split_alloc.qnt`, and under ARM weak memory `split_alloc_wm.qnt`) and a proposed lock-free skiplist that has no C implementation yet (`shared_skiplist.qnt`, its configurations, rule-removed variants, eviction, range scans and node-pool free lists in `shared_skiplist_configs.qnt`, `shared_skiplist_configs2.qnt`, `shared_skiplist_variants.qnt`, `shared_skiplist_evict.qnt`, `shared_skiplist_scan.qnt` and `shared_skiplist_pool.qnt`, and under ARM weak memory `shared_skiplist_wm.qnt`, with its configurations in `shared_skiplist_wm_configs.qnt`, variants in `shared_skiplist_wm_variants.qnt` and `shared_skiplist_wm_put_variants.qnt`, and eviction and scans in `shared_skiplist_wm_evict.qnt`, `shared_skiplist_wm_evict_variants.qnt` and `shared_skiplist_wm_scan_variants.qnt`, crashes in `shared_skiplist_wm_crash.qnt` and node pools in `shared_skiplist_wm_pool.qnt`). Run with `quint run` (random simulation) or `quint verify --backend tlc` (exhaustive, with `--invariant safety`, or `--temporal progress` for lock-freedom in the skiplist models; only one at a time, they share a port). A TLC run that prints no state count checked nothing: Quint's translation fails silently once a file holds too many instances of a large model.
+`spec/` holds Quint models, described in `spec/README.md` with their results: the queue (`shared_q.qnt`), the queue under ARM weak memory (`weak_mem.qnt`, with node reuse through the free list and the LIFO stack `queue_reuse_wm.qnt`, and reading the head item's time and id while removes reuse its data slot `queue_head_wm.qnt`), the bucket allocator (`data_alloc.qnt`), extent growth (`extent.qnt`, and under ARM weak memory `extent_wm.qnt`), the map protocol including growth and eviction (`shared_map.qnt`), the map under ARM weak memory (`shared_map_wm.qnt`, its deferred release of retired indexes in `map_defer_wm.qnt`, and change notification with the token mark in `map_notify_wm.qnt`), the splitting allocator (`split_alloc.qnt`, and under ARM weak memory `split_alloc_wm.qnt`) and the lock-free skiplist implemented in `src/shared_skiplist.c` (`shared_skiplist.qnt`, its configurations, rule-removed variants, eviction, range scans and node-pool free lists in `shared_skiplist_configs.qnt`, `shared_skiplist_configs2.qnt`, `shared_skiplist_variants.qnt`, `shared_skiplist_evict.qnt`, `shared_skiplist_scan.qnt` and `shared_skiplist_pool.qnt`, and under ARM weak memory `shared_skiplist_wm.qnt`, with its configurations in `shared_skiplist_wm_configs.qnt`, variants in `shared_skiplist_wm_variants.qnt` and `shared_skiplist_wm_put_variants.qnt`, and eviction and scans in `shared_skiplist_wm_evict.qnt`, `shared_skiplist_wm_evict_variants.qnt` and `shared_skiplist_wm_scan_variants.qnt`, crashes in `shared_skiplist_wm_crash.qnt` and node pools in `shared_skiplist_wm_pool.qnt`). Run with `quint run` (random simulation) or `quint verify --backend tlc` (exhaustive, with `--invariant safety`, or `--temporal progress` for lock-freedom in the skiplist models; only one at a time, they share a port). A TLC run that prints no state count checked nothing: Quint's translation fails silently once a file holds too many instances of a large model.
 
 ## Code Modification Guidelines
 
@@ -222,6 +263,7 @@ The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is corr
 - **Memory layout versions:** The queue header uses a VERSION field. Structural changes to shared memory layout require version increment and migration logic.
 - **Lock-free invariants:** Modifications to queue operations must maintain lock-free progress guarantees and ABA counter semantics.
 - **Map protocol changes:** Change the model in `spec/shared_map.qnt` first and check it, including the rule-removed variants, before changing `shared_map.c`. The model only sees the interleavings its configurations allow (the key-mismatch rule R4b was missed until a configuration reused a freed pair for another key), so add a configuration for any new interleaving the code depends on.
+- **Skiplist protocol changes:** the same, in `spec/shared_skiplist.qnt` and `spec/shared_skiplist_wm.qnt` and their configuration and variant files. Bump `SLVERSION` on any change to the header, node or pair layout. The model's read sites `link`, `node`, `valid`, `vword`, `copy` and `pkey` must stay ordered loads; the two full fences and the high-word-first release stores on reuse are required under ARM.
 - **Map reads:** Any new read of shared map state must be an `ALOAD`, and anything read from a pair must be confirmed by re-reading the entry word before it is used as a length, returned, or treated as "not this key".
 - **Map layout:** Bump `MPVERSION` on any change to the header, bucket, entry or index descriptor. There is no migration: older maps are rejected on open.
 - **Shared memory expansion:** The library supports dynamic growth via `resize_extent()` and `expand()`. New allocations must be lock-free compatible.
