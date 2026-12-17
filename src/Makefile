@@ -4,13 +4,14 @@ SHELL = /bin/bash
 
 CC = gcc
 CFLAGS = -I../include -g3 -fPIC -std=gnu11 -pedantic -Wall
-OBJECTS = shared.o shared_q.o shared_map.o shared_int.o
+OBJECTS = shared.o shared_q.o shared_map.o shared_skiplist.o shared_int.o
 TESTDIRS = test
 TESTINT = test_internal
 TESTSHR = test_share
 TESTQ = test_shrq
 TESTMAP = test_shrmap
-TESTS = $(TESTINT) $(TESTSHR) $(TESTQ) $(TESTMAP)
+TESTSL = test_shrsl
+TESTS = $(TESTINT) $(TESTSHR) $(TESTQ) $(TESTMAP) $(TESTSL)
 LIB = -lrt -lpthread -latomic
 
 # Architecture detection
@@ -43,12 +44,12 @@ rh7: CFLAGS = -I../include -g3 -fPIC -std=gnu99 -Wall
 rh7: all64
 
 all64: CFLAGS += $(ARCH_FLAGS) -c -O3
-all64: shared shared_int shared_q shared_map
+all64: shared shared_int shared_q shared_map shared_skiplist
 
 debug: debug64
 
 debug64: CFLAGS += $(ARCH_FLAGS) -c -O0
-debug64: shared shared_int shared_q shared_map
+debug64: shared shared_int shared_q shared_map shared_skiplist
 
 check: all64
 	@for i in $(TESTDIRS); \
@@ -70,6 +71,10 @@ checkq64: shared64 shared_q
 checkmap64: CFLAGS += $(ARCH_FLAGS) -c -O0
 checkmap64: shared64 shared_map
 	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkmap64
+
+checksl64: CFLAGS += $(ARCH_FLAGS) -c -O0
+checksl64: shared64 shared_skiplist
+	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checksl64
 checkint64: shared64
 	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkint64
 
@@ -86,5 +91,5 @@ clean:
 		$(MAKE) -C $$i clean || exit 1; \
 	done
 
-.PHONY: all all64 debug debug64 check check64 checkmap64 checkq64
+.PHONY: all all64 debug debug64 check check64 checkmap64 checkq64 checksl64
 .PHONY: clean shared64 checkint64 checkshr64 

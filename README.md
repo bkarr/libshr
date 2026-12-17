@@ -58,6 +58,32 @@ are never merged, one that has filled with small values may refuse a large one
 holds a reference into shared memory
 - Test name to verify that it is a valid map
 
+
+#### Features of shared_skiplist
+- Lock-free skiplist of key/value pairs shared between processes, kept in key
+order: keys are byte strings compared as `memcmp` compares them, a shorter key
+before a longer one that starts with it (store integers big-endian to order
+them numerically)
+- Keys and values of arbitrary size, with no preset maximum
+- add (fails if the key exists), put (insert or replace, returning the value
+replaced), get, and remove (returning the value removed)
+- Walk the keys in order from any key, one per call (`shr_sl_next`), optionally
+keys only.  Keys come back in increasing order; a key present for the whole
+walk is returned, with a value it had during the walk
+- Pop the smallest or the largest key (`shr_sl_pop`), for a priority queue
+shared between processes
+- Optional memory limit: when it is reached the skiplist evicts the smallest key
+(`SL_EVICT_LOW`) or the largest (`SL_EVICT_HIGH`), refusing with
+`SH_ERR_LIMIT` a key that would itself be evicted first, so a full skiplist
+keeps the best keys; or refuses adds and puts with `SH_ERR_NOMEM`
+(`SL_FAIL_WHEN_FULL`)
+- Every value returned is a copy in the caller's buffer
+- Test name to verify that it is a valid skiplist
+
+The protocol was modelled in Quint before it was written and checked
+exhaustively, under ARM's weak memory model too, with process crashes; see
+`spec/README.md`.
+
 #### Changes to shared_q since 0.17.3
 - Runs on ARM64 as well as x86_64, with builds tuned for AWS Graviton 2 to 5;
 one set of atomic primitives is used on both
@@ -87,9 +113,13 @@ shared_map
 - shared_map -- associative map of key/value pairs of arbitrary data. Unit
 tests and multi-threaded stress tests pass on x86_64. It has not yet been run
 on ARM64, and its memory layout may still change
+- shared_skiplist -- ordered map of key/value pairs of arbitrary data, also a
+priority queue. Unit tests and multi-threaded stress tests (`shrsl_harness`)
+pass on x86_64. It has not yet been run on ARM64, and its interface and memory
+layout may still change
 
 #### Threads and handles
-A queue or map handle (`shr_q_s *`, `shr_map_s *`) may be used by any number
+A queue, map or skiplist handle (`shr_q_s *`, `shr_map_s *`, `shr_sl_s *`) may be used by any number
 of threads at once, or each thread may open its own; both work the same way.
 - Close or destroy a handle only after every other thread has finished with
 it. Nothing counts the threads using a handle, so a call still running on it
@@ -114,6 +144,21 @@ store much larger ones, because freed memory blocks are split but never merged
 - If a process is killed in the middle of a call, memory of retired indexes is
 no longer released, and one slot of the index may be left unusable; the map
 keeps working
+
+#### Known limits of shared_skiplist
+- No zero copy access to values, and no vector values or update and delete by
+state token, as the map has
+- Lock-free, not wait-free: a call restarts its search on any change it meets,
+so under heavy contention on a few keys one call can take a long time
+- Nodes are never returned to the memory allocator, only reused for new keys,
+so memory given to a skiplist that held many keys stays with it
+- As with the map, freed blocks are never merged
+- With a memory limit, an add or put can still fail with `SH_ERR_NOMEM` when
+eviction does not free a block of the right size in time; it evicts at most 8
+keys for one call
+- If a process is killed in the middle of a call, at most one key's memory is
+lost; a key it was removing may stay in the list as removed until another add
+or put of that key unlinks it; the skiplist keeps working
 
 ***
 
@@ -206,6 +251,26 @@ In the run with a memory limit, "out of memory" counts adds and puts that were
 refused because eviction did not free a block of the right size in time.  It
 varies from none to tens of thousands between runs of this workload, which
 mixes value sizes from 16 to 512 bytes.
+
+Stress test of shared_skiplist:
+
+    ~/libshr $ cd shrsl_harness
+    ~/libshr/shrsl_harness $ ./shrsl_harness 8 2000 200000
+    keys present=1418 walked=1418 count=1418 inserts-removes=1418 errors=0
+    skiplist size=1052672 bytes
+    time:  0.4595
+    rate:  3481321 calls per second
+    PASSED
+
+The arguments are those of `shrmap_harness`.  Keys are `key-` and 8 digits,
+so most keys share their first 8 bytes and every comparison reads the key
+itself.  At the end the keys present are counted by reading each one, by
+walking the list in order (which must return them in increasing order), by
+the skiplist's own count, and by inserts less removes.  `-1`, `-s` and `-f`
+are as for the map; `-h` makes a limited skiplist evict its largest keys
+rather than its smallest, and `-p` makes the threads also pop from either
+end.  With a limit it also counts calls refused because the key would have
+been evicted first, which is not a failure.
 
 ## Install
     ~/libshr $ sudo make install
@@ -396,6 +461,50 @@ the value has not been replaced since.
     }
 
 Another process attaches to the same map with `shr_map_open( &map, "example" )`.
+
+## Using shared_skiplist
+
+    #include <shared_skiplist.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+
+    int main( void ) {
+
+        shr_sl_s *sl = NULL;
+        void *buffer = NULL;        // allocated and grown by the library
+        size_t size = 0;
+
+        // 0 means no memory limit; with one, SL_EVICT_LOW drops the smallest key
+        if ( shr_sl_create( &sl, "example", 0, SL_FAIL_WHEN_FULL ) != SH_OK ) {
+            return 1;
+        }
+
+        char *keys[] = { "pear", "apple", "fig" };
+        for ( int i = 0; i < 3; i++ ) {
+            shr_sl_add( sl, (uint8_t*) keys[ i ], strlen( keys[ i ] ), &i, sizeof(i) );
+        }
+
+        // in key order: apple, fig, pear
+        sl_item_s item = shr_sl_next( sl, NULL, 0, 0, &buffer, &size );
+        while ( item.status == SH_OK ) {
+            printf( "%.*s=%d\n", (int) item.klength, (char*) item.key, *(int*) item.value );
+            item = shr_sl_next( sl, item.key, item.klength, 0, &buffer, &size );
+        }
+
+        // take the largest
+        item = shr_sl_pop( sl, SL_HIGH, &buffer, &size );
+        if ( item.status == SH_OK ) {
+            printf( "popped %.*s\n", (int) item.klength, (char*) item.key );
+        }
+
+        free( buffer );
+        shr_sl_destroy( &sl );      // or shr_sl_close to leave it for others
+        return 0;
+    }
+
+It prints `apple=1`, `fig=2`, `pear=0` and `popped pear`.  Another process
+attaches with `shr_sl_open( &sl, "example" )`.
 
 ## Examples
 For right now, unit tests, the multi-threaded test harnesses, and the command line

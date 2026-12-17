@@ -39,6 +39,7 @@ tags
 *.x86_64
 *.hex
 test_shrmap
+test_shrsl
 test_shrq
 test_internal
 test_shared
@@ -46,6 +47,7 @@ sharedq/sharedq
 shrq_harness/shrq_harness
 sharedmap/sharedmap
 shrmap_harness/shrmap_harness
+shrsl_harness/shrsl_harness
 cppconnect
 cppsplitter
 

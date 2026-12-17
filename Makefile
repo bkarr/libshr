@@ -2,8 +2,8 @@ SHELL = /bin/sh
 .SUFFIXES:
 .SUFFIXES: .c .o
 
-SUBDIRS		= src lib shrq_harness shrmap_harness sharedq sharedmap examples
-MKDIRS		= src lib shrq_harness shrmap_harness sharedq sharedmap
+SUBDIRS		= src lib shrq_harness shrmap_harness shrsl_harness sharedq sharedmap examples
+MKDIRS		= src lib shrq_harness shrmap_harness shrsl_harness sharedq sharedmap
 TESTDIRS	= src
 INSTDIRS	= include lib sharedq sharedmap
 EXDIRS		= examples
