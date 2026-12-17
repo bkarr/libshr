@@ -47,9 +47,7 @@ shrq_harness/shrq_harness
 sharedmap/sharedmap
 shrmap_harness/shrmap_harness
 cppconnect
-dconnect
 cppsplitter
-dsplitter
 
 # Packages #
 ############

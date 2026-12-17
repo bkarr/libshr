@@ -32,7 +32,8 @@ using namespace std;
 int main(int argc, char *argv[])
 {
     if (argc < 4 || argc > 4) {
-        cout << "cppsplitter <inqueue<outqueue1> <outqueue2>" << endl;
+        cout << "cppsplitter <inqueue> <outqueue1> <outqueue2>" << endl;
+        return 1;
     }
 
     shr_q_s *in = NULL;
@@ -43,11 +44,11 @@ int main(int argc, char *argv[])
     if (status == SH_ERR_EXIST) {
         status = shr_q_create(&in, argv[1], 0, SQ_READ_ONLY);
         if (status) {
-            cout << "error input queue:  " << shr_q_explain(status) << endl;
+            cout << "error input queue:  " << shr_explain(status) << endl;
             return 0;
         }
     } else if (status) {
-        cout << "error input queue:  " << shr_q_explain(status) << endl;
+        cout << "error input queue:  " << shr_explain(status) << endl;
         return 0;
     }
 
@@ -55,11 +56,11 @@ int main(int argc, char *argv[])
     if (status == SH_ERR_EXIST) {
         status = shr_q_create(&out1, argv[2], 0, SQ_WRITE_ONLY);
         if (status) {
-            cout << "error output queue 1:  " << shr_q_explain(status) << endl;
+            cout << "error output queue 1:  " << shr_explain(status) << endl;
             return 0;
         }
     } else if (status) {
-        cout << "error output queue 1:  " << shr_q_explain(status) << endl;
+        cout << "error output queue 1:  " << shr_explain(status) << endl;
         return 0;
     }
 
@@ -67,11 +68,11 @@ int main(int argc, char *argv[])
     if (status == SH_ERR_EXIST) {
         status = shr_q_create(&out2, argv[3], 0, SQ_WRITE_ONLY);
         if (status) {
-            cout << "error output queue 2:  " << shr_q_explain(status) << endl;
+            cout << "error output queue 2:  " << shr_explain(status) << endl;
             return 0;
         }
     } else if (status) {
-        cout << "error output queue 2:  " << shr_q_explain(status) << endl;
+        cout << "error output queue 2:  " << shr_explain(status) << endl;
         return 0;
     }
 
@@ -79,18 +80,18 @@ int main(int argc, char *argv[])
     do {
         item = shr_q_remove_wait(in, &item.buffer, &item.buf_size);
         if (item.status) {
-            cout << "error input queue:  " << shr_q_explain(item.status) << endl;
+            cout << "error input queue:  " << shr_explain(item.status) << endl;
             break;
         }
         string output = string((char*)item.value, item.length) + ", c++ splitter";
         status = shr_q_add(out1, (void*)output.c_str(), output.size());
         if (status) {
-            cout << "error output queue 1:  " << shr_q_explain(status) << endl;
+            cout << "error output queue 1:  " << shr_explain(status) << endl;
             break;
         }
         status = shr_q_add(out2, (void*)output.c_str(), output.size());
         if (status) {
-            cout << "error output queue 2:  " << shr_q_explain(status) << endl;
+            cout << "error output queue 2:  " << shr_explain(status) << endl;
             break;
         }
     } while (item.status == SH_OK);

@@ -33,6 +33,7 @@ int main(int argc, char *argv[])
 {
     if (argc < 2 || argc > 3) {
         cout << "cppconnect <inqueue> [<outqueue>]" << endl;
+        return 1;
     }
 
     shr_q_s *in = NULL;
@@ -42,11 +43,11 @@ int main(int argc, char *argv[])
     if (status == SH_ERR_EXIST) {
         status = shr_q_create(&in, argv[1], 0, SQ_READ_ONLY);
         if (status) {
-            cout << "error input queue:  " << shr_q_explain(status) << endl;
+            cout << "error input queue:  " << shr_explain(status) << endl;
             return 0;
         }
     } else if (status) {
-        cout << "error input queue:  " << shr_q_explain(status) << endl;
+        cout << "error input queue:  " << shr_explain(status) << endl;
         return 0;
     }
 
@@ -55,11 +56,11 @@ int main(int argc, char *argv[])
         if (status == SH_ERR_EXIST) {
             status = shr_q_create(&out, argv[2], 0, SQ_WRITE_ONLY);
             if (status) {
-                cout << "error output queue:  " << shr_q_explain(status) << endl;
+                cout << "error output queue:  " << shr_explain(status) << endl;
                 return 0;
             }
         } else if (status) {
-            cout << "error output queue:  " << shr_q_explain(status) << endl;
+            cout << "error output queue:  " << shr_explain(status) << endl;
             return 0;
         }
     }
@@ -68,7 +69,7 @@ int main(int argc, char *argv[])
     do {
         item = shr_q_remove_wait(in, &item.buffer, &item.buf_size);
         if (item.status) {
-            cout << "error input queue:  " << shr_q_explain(item.status) << endl;
+            cout << "error input queue:  " << shr_explain(item.status) << endl;
             break;
         }
         string output = string((char*)item.value, item.length) + ", c++ connect";
@@ -77,7 +78,7 @@ int main(int argc, char *argv[])
         } else {
             status = shr_q_add(out, (void*)output.c_str(), output.size());
             if (status) {
-                cout << "error output queue:  " << shr_q_explain(status) << endl;
+                cout << "error output queue:  " << shr_explain(status) << endl;
                 break;
             }
         }

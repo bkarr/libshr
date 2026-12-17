@@ -1,6 +1,6 @@
 SHELL = /bin/sh
 
-SUBDIRS		= cpp d
+SUBDIRS		= cpp
 
 all:
 	@set -e

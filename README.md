@@ -401,5 +401,7 @@ Another process attaches to the same map with `shr_map_open( &map, "example" )`.
 For right now, unit tests, the multi-threaded test harnesses, and the command line
 utilities all provide working examples of how to use the library.
 
-There are also examples in C++ and D languages in the examples subdirectory.  The D language examples use the dmd compiler version 2.067.1.  To build the
-examples simply enter 'make examples' on the command line in the libshr directory.
+There are also examples in C++ in the examples subdirectory: a connector that
+passes items from one queue to another, and a splitter that copies each item to
+two queues.  To build them enter 'make examples' on the command line in the
+libshr directory.

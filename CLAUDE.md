@@ -23,7 +23,7 @@ make check
 # Build and install library and utilities
 sudo make install
 
-# Build examples (C++ and D language)
+# Build examples (C++)
 make examples
 
 # Clean build artifacts
@@ -173,7 +173,7 @@ Makefile              # Top-level: iterates through subdirs
 ├── sharedmap/Makefile  # Builds map CLI utility
 ├── shrq_harness/Makefile  # Builds queue test harness
 ├── shrmap_harness/Makefile  # Builds map test harness
-└── examples/Makefile # Builds C++ and D examples
+└── examples/Makefile # Builds the C++ examples
 ```
 
 Common flags: `-std=gnu11 -pedantic -Wall -fPIC`, plus architecture flags from `src/Makefile` (`-mcx16` on x86_64, `-march` / `-mcpu` on ARM64)
