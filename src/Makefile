@@ -51,12 +51,9 @@ debug64: CFLAGS += $(ARCH_FLAGS) -c -O0
 debug64: shared shared_int shared_q shared_map
 
 check: all64
-	@set -e
 	@for i in $(TESTDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) check; \
-		cd ..; \
+		$(MAKE) -C $$i check || exit 1; \
 	done
 
 check64: CFLAGS += $(ARCH_FLAGS) -DTESTMAIN -O0
@@ -68,29 +65,25 @@ shared64: shared shared_int
 
 checkq64: CFLAGS += $(ARCH_FLAGS) -c -O0
 checkq64: shared64 shared_q
-	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkq64 && cd ..
+	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkq64
 
-checkmap64: CFLAGS += -o $(TESTMAP)
+checkmap64: CFLAGS += $(ARCH_FLAGS) -c -O0
 checkmap64: shared64 shared_map
+	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkmap64
 checkint64: shared64
-	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkint64 && cd ..
+	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkint64
 
 checkshr64: shared64
-	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkshr64 && cd ..
+	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkshr64
 
 %: %.c
 	@$(CC) $< $(CFLAGS) $(LIB)
 
 clean:
-	@if test -f core*; then \
-		@rm core*; \
-	fi
-	@rm -f -- $(OBJECTS) $(TESTS)
+	@rm -f -- core core.* $(OBJECTS) $(TESTS)
 	@for i in $(TESTDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) clean; \
-		cd ..; \
+		$(MAKE) -C $$i clean || exit 1; \
 	done
 
 .PHONY: all all64 debug debug64 check check64 checkmap64 checkq64

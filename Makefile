@@ -9,103 +9,70 @@ INSTDIRS	= include lib sharedq sharedmap
 EXDIRS		= examples
 
 all:
-	@set -e
 	@for i in $(MKDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE); \
-		cd ..; \
+		$(MAKE) -C $$i || exit 1; \
 	done
 
 rh7:
-	@set -e
 	@for i in $(MKDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) rh7; \
-		cd ..; \
+		$(MAKE) -C $$i rh7 || exit 1; \
 	done
 
 all64:
-	@set -e
 	@for i in $(MKDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) all64; \
-		cd ..; \
+		$(MAKE) -C $$i all64 || exit 1; \
 	done
 
 # ARM64/Graviton optimized builds
 graviton2:
-	@set -e
 	@for i in $(MKDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) GRAVITON=2 all64; \
-		cd ..; \
+		$(MAKE) -C $$i GRAVITON=2 all64 || exit 1; \
 	done
 
 graviton3:
-	@set -e
 	@for i in $(MKDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) GRAVITON=3 all64; \
-		cd ..; \
+		$(MAKE) -C $$i GRAVITON=3 all64 || exit 1; \
 	done
 
 graviton4:
-	@set -e
 	@for i in $(MKDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) GRAVITON=4 all64; \
-		cd ..; \
+		$(MAKE) -C $$i GRAVITON=4 all64 || exit 1; \
 	done
 
 graviton5:
-	@set -e
 	@for i in $(MKDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) GRAVITON=5 all64; \
-		cd ..; \
+		$(MAKE) -C $$i GRAVITON=5 all64 || exit 1; \
 	done
 
 clean:
-	@set -e
 	@for i in $(SUBDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) clean; \
-		cd ..; \
+		$(MAKE) -C $$i clean || exit 1; \
 	done
 
 check:
-	@set -e
 	@for i in $(TESTDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE) check; \
-		cd ..; \
+		$(MAKE) -C $$i check || exit 1; \
 	done
 
 install:
-		@set -e
 		@for i in $(INSTDIRS); \
 		do \
-			cd $$i; \
-			$(MAKE) install; \
-			cd ..; \
+			$(MAKE) -C $$i install || exit 1; \
 		done
 
 examples:
-	@set -e
 	@for i in $(EXDIRS); \
 	do \
-		cd $$i; \
-		$(MAKE); \
-		cd ..; \
+		$(MAKE) -C $$i || exit 1; \
 	done
 
 .PHONY: all all64 clean check install examples

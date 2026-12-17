@@ -38,9 +38,6 @@ checkshr64: clean test_shared
 	@$(CC) $< $(CFLAGS) $(LIB)
 
 clean:
-	@if test -f core*; then \
-		@rm core*; \
-	fi
-	@rm -f -- $(TESTS)
+	@rm -f -- core core.* $(TESTS)
 
 .PHONY: clean checkint64 checkshr64 checkq64 checkmap64
