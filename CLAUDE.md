@@ -48,6 +48,7 @@ The build system creates:
 - `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness for the queue
 - `sharedmap/sharedmap` - command-line map utility (create, with `-f` for fail-when-full; destroy, list, add, put, get, remove, update, delete, attr, select, load, dump, whose output `load` reads back, and watch, which prints changes as they happen)
 - `shrmap_harness/shrmap_harness` - multi-threaded stress test harness for the map
+- `sharedsl/sharedsl` - command-line skiplist utility (create, with an optional limit and `low`, `high` or `fail`; destroy, list, add, put, get, remove, next, pop, load, and dump in key order over an optional range, whose output `load` reads back)
 - `shrsl_harness/shrsl_harness` - multi-threaded stress test harness for the skiplist
 
 ## Testing
@@ -207,6 +208,7 @@ Makefile              # Top-level: iterates through subdirs
 ├── lib/Makefile      # Creates libshr.a and libshr.so from objects
 ├── sharedq/Makefile  # Builds queue CLI utility
 ├── sharedmap/Makefile  # Builds map CLI utility
+├── sharedsl/Makefile   # Builds skiplist CLI utility
 ├── shrq_harness/Makefile  # Builds queue test harness
 ├── shrmap_harness/Makefile  # Builds map test harness
 ├── shrsl_harness/Makefile  # Builds skiplist test harness

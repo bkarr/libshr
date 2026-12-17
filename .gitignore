@@ -46,6 +46,7 @@ test_shared
 sharedq/sharedq
 shrq_harness/shrq_harness
 sharedmap/sharedmap
+sharedsl/sharedsl
 shrmap_harness/shrmap_harness
 shrsl_harness/shrsl_harness
 cppconnect

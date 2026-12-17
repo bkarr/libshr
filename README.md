@@ -108,6 +108,7 @@ shared_q
 - shrmap_harness -- multi-threaded test harness for performance/stress testing
 shared_map
 - sharedmap -- command line utility for managing/testing maps
+- sharedsl -- command line utility for managing/testing skiplists
 
 #### Newly working
 - shared_map -- associative map of key/value pairs of arbitrary data. Unit
@@ -416,6 +417,70 @@ been evicted first, which is not a failure.
 A value that names a file stores the contents of the file.  The token printed
 with -v identifies one stored value; update and delete take it and act only if
 the value has not been replaced since.
+
+## Command line interface for skiplists
+
+    ~/libshr/sharedsl $ ./sharedsl help
+    sharedsl [modifiers] <cmd>
+
+       cmds			 actions
+      ------		----------
+      add			add key and value, fails if key exists
+      create		create skiplist
+      destroy		destroy skiplist
+      dump			print keys and values in key order, or those in a range
+      get			print value of key
+      help			print list of commands
+      list			list of skiplists
+      load			put a key and value for each line of input
+      next			print the first key after a key, and its value
+      pop			remove and print the smallest or largest key
+      put			add key and value, or replace value of key
+      remove		remove key and print its value
+
+       modifiers		 effects
+      -----------		---------
+      -h			prints help for the specified command
+      -x			prints output as hex dump
+      -v			prints output with headers
+
+    ~/libshr/sharedsl $ ./sharedsl create scores
+    ~/libshr/sharedsl $ ./sharedsl add scores carol 71
+    ~/libshr/sharedsl $ ./sharedsl add scores alice 93
+    ~/libshr/sharedsl $ ./sharedsl add scores bob 85
+    ~/libshr/sharedsl $ ./sharedsl -v put scores bob 88
+    token:  8
+    length: 2
+    85
+    ~/libshr/sharedsl $ ./sharedsl get scores bob
+    88
+    ~/libshr/sharedsl $ ./sharedsl dump scores
+    alice	93
+    bob	88
+    carol	71
+    ~/libshr/sharedsl $ ./sharedsl dump scores b c
+    bob	88
+    ~/libshr/sharedsl $ ./sharedsl next scores alice
+    bob	88
+    ~/libshr/sharedsl $ ./sharedsl pop scores high
+    carol	71
+    ~/libshr/sharedsl $ ./sharedsl -v list
+
+    	 skiplists 		  count 		   size 	 when full
+    	-----------		---------		----------	-----------
+    	scores          	        2		      4096	 evict low
+
+    ~/libshr/sharedsl $ ./sharedsl remove scores bob
+    88
+    ~/libshr/sharedsl $ ./sharedsl destroy scores
+
+A value that names a file stores the contents of the file.  `create` takes an
+optional memory limit and then `low`, `high` or `fail`: evict the smallest key
+(the default), evict the largest, or refuse.  `dump` prints keys in order, from
+`<from>` and up to `<to>` if they are given, in the format `load` reads; `-k`
+prints keys only.  `next` prints the first key after a key (`-i` includes the
+key itself), and `pop` removes the `low` or `high` end.  With `-v`, `put`
+prints the value it replaced.
 
 ## Using shared_map
 
