@@ -1,6 +1,6 @@
 # libshr
 
-Version: 0.19.0
+Version: 0.20.0
 
 Library of data structures that exist in POSIX shared memory to be used
 for interprocess communications.
