@@ -34,6 +34,7 @@ THE SOFTWARE.
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <shared.h>
 #include "shared_int.h"
 #include "shared_q.h"
 
@@ -489,45 +490,45 @@ static void test_addv_errors(void)
     sh_status_e status;
     shr_q_s *q = NULL;
     shr_q_s *tq = NULL;
-    sq_vec_s vector[2] = {{0, 0}, {0, 0}};
+    sh_vec_s vector[2] = {{0, 0}, {0, 0}};
 
-    status = shr_q_addv(q, vector, 1);
+    status = shr_q_addv(q, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     shm_unlink("testq");
     status = shr_q_create(&q, "testq", 1, SQ_IMMUTABLE);
     assert(status == SH_OK);
-    status = shr_q_addv(q, NULL, 1);
+    status = shr_q_addv(q, NULL, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
-    status = shr_q_addv(q, vector, 0);
+    status = shr_q_addv(q, vector, 0, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
-    status = shr_q_addv(q, vector, 1);
+    status = shr_q_addv(q, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_STATE);
     status = shr_q_open(&tq, "testq", SQ_READ_ONLY);
     assert(status == SH_OK);
-    status = shr_q_addv(tq, vector, 1);
+    status = shr_q_addv(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_STATE);
     status = shr_q_close(&tq);
     assert(status == SH_OK);
     status = shr_q_open(&tq, "testq", SQ_WRITE_ONLY);
     assert(status == SH_OK);
-    status = shr_q_addv(tq, vector, 1);
+    status = shr_q_addv(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[0].base = "test";
-    status = shr_q_addv(tq, vector, 1);
+    status = shr_q_addv(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[0].base = NULL;
     vector[0].len = 4;
-    status = shr_q_addv(tq, vector, 1);
+    status = shr_q_addv(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[0].base = "test";
     vector[0].len = 4;
     vector[1].base = "test1";
     vector[1].len = 0;
-    status = shr_q_addv(tq, vector, 2);
+    status = shr_q_addv(tq, vector, 2, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[1].base = NULL;
     vector[1].len = 5;
-    status = shr_q_addv(tq, vector, 2);
+    status = shr_q_addv(tq, vector, 2, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     status = shr_q_close(&tq);
     assert(status == SH_OK);
@@ -540,45 +541,45 @@ static void test_addv_wait_errors(void)
     sh_status_e status;
     shr_q_s *q = NULL;
     shr_q_s *tq = NULL;
-    sq_vec_s vector[2] = {{0, 0}, {0, 0}};
+    sh_vec_s vector[2] = {{0, 0}, {0, 0}};
 
-    status = shr_q_addv_wait(q, vector, 1);
+    status = shr_q_addv_wait(q, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     shm_unlink("testq");
     status = shr_q_create(&q, "testq", 1, SQ_IMMUTABLE);
     assert(status == SH_OK);
-    status = shr_q_addv_wait(q, NULL, 1);
+    status = shr_q_addv_wait(q, NULL, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
-    status = shr_q_addv_wait(q, vector, 0);
+    status = shr_q_addv_wait(q, vector, 0, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
-    status = shr_q_addv_wait(q, vector, 1);
+    status = shr_q_addv_wait(q, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_STATE);
     status = shr_q_open(&tq, "testq", SQ_READ_ONLY);
     assert(status == SH_OK);
-    status = shr_q_addv_wait(tq, vector, 1);
+    status = shr_q_addv_wait(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_STATE);
     status = shr_q_close(&tq);
     assert(status == SH_OK);
     status = shr_q_open(&tq, "testq", SQ_WRITE_ONLY);
     assert(status == SH_OK);
-    status = shr_q_addv_wait(tq, vector, 1);
+    status = shr_q_addv_wait(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[0].base = "test";
-    status = shr_q_addv_wait(tq, vector, 1);
+    status = shr_q_addv_wait(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[0].base = NULL;
     vector[0].len = 4;
-    status = shr_q_addv_wait(tq, vector, 1);
+    status = shr_q_addv_wait(tq, vector, 1, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[0].base = "test";
     vector[0].len = 4;
     vector[1].base = "test1";
     vector[1].len = 0;
-    status = shr_q_addv_wait(tq, vector, 2);
+    status = shr_q_addv_wait(tq, vector, 2, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     vector[1].base = NULL;
     vector[1].len = 5;
-    status = shr_q_addv_wait(tq, vector, 2);
+    status = shr_q_addv_wait(tq, vector, 2, SH_TUPLE_T);
     assert(status == SH_ERR_ARG);
     status = shr_q_close(&tq);
     assert(status == SH_OK);
@@ -592,47 +593,47 @@ static void test_addv_timedwait_errors(void)
     shr_q_s *q = NULL;
     shr_q_s *tq = NULL;
     struct timespec ts = {0};
-    sq_vec_s vector[2] = {{0, 0}, {0, 0}};
+    sh_vec_s vector[2] = {{0, 0}, {0, 0}};
 
-    status = shr_q_addv_timedwait(q, vector, 1, &ts);
+    status = shr_q_addv_timedwait(q, vector, 1, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
     shm_unlink("testq");
     status = shr_q_create(&q, "testq", 1, SQ_IMMUTABLE);
     assert(status == SH_OK);
-    status = shr_q_addv_timedwait(q, NULL, 1, &ts);
+    status = shr_q_addv_timedwait(q, NULL, 1, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
-    status = shr_q_addv_timedwait(q, vector, 0, &ts);
+    status = shr_q_addv_timedwait(q, vector, 0, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
-    status = shr_q_addv_timedwait(q, vector, 1, NULL);
+    status = shr_q_addv_timedwait(q, vector, 1, SH_TUPLE_T, NULL);
     assert(status == SH_ERR_ARG);
-    status = shr_q_addv_timedwait(q, vector, 1, &ts);
+    status = shr_q_addv_timedwait(q, vector, 1, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_STATE);
     status = shr_q_open(&tq, "testq", SQ_READ_ONLY);
     assert(status == SH_OK);
-    status = shr_q_addv_timedwait(tq, vector, 1, &ts);
+    status = shr_q_addv_timedwait(tq, vector, 1, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_STATE);
     status = shr_q_close(&tq);
     assert(status == SH_OK);
     status = shr_q_open(&tq, "testq", SQ_WRITE_ONLY);
     assert(status == SH_OK);
-    status = shr_q_addv_timedwait(tq, vector, 1, &ts);
+    status = shr_q_addv_timedwait(tq, vector, 1, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
     vector[0].base = "test";
-    status = shr_q_addv_timedwait(tq, vector, 1, &ts);
+    status = shr_q_addv_timedwait(tq, vector, 1, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
     vector[0].base = NULL;
     vector[0].len = 4;
-    status = shr_q_addv_timedwait(tq, vector, 1, &ts);
+    status = shr_q_addv_timedwait(tq, vector, 1, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
     vector[0].base = "test";
     vector[0].len = 4;
     vector[1].base = "test1";
     vector[1].len = 0;
-    status = shr_q_addv_timedwait(tq, vector, 2, &ts);
+    status = shr_q_addv_timedwait(tq, vector, 2, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
     vector[1].base = NULL;
     vector[1].len = 5;
-    status = shr_q_addv_timedwait(tq, vector, 2, &ts);
+    status = shr_q_addv_timedwait(tq, vector, 2, SH_TUPLE_T, &ts);
     assert(status == SH_ERR_ARG);
     status = shr_q_close(&tq);
     assert(status == SH_OK);
@@ -1016,7 +1017,7 @@ static void test_vector_operations(void)
     shr_q_s *q = NULL;
     sq_item_s item = {0};
     struct timespec ts = {0};
-    sq_vec_s vector[2] = {{0}, {0}};
+    sh_vec_s vector[2] = {{0}, {0}};
 
     vector[0].type = SH_ASCII_T;
     vector[1].type = SH_ASCII_T;
@@ -1025,7 +1026,7 @@ static void test_vector_operations(void)
     assert(status == SH_OK);
     vector[0].base = "token";
     vector[0].len = 5;
-    status = shr_q_addv(q, vector, 1);
+    status = shr_q_addv(q, vector, 1, SH_TUPLE_T);
     assert(status == SH_OK);
     item = shr_q_remove(q, &item.buffer, &item.buf_size);
     assert(item.status == SH_OK);
@@ -1041,15 +1042,15 @@ static void test_vector_operations(void)
     assert(memcmp(item.vector[0].base, "token", 5) == 0);
     vector[1].base = "test1";
     vector[1].len = 5;
-    status = shr_q_addv(q, vector, 2);
+    status = shr_q_addv(q, vector, 2, SH_TUPLE_T);
     assert(status == SH_OK);
     vector[1].base = "test2";
     vector[1].len = 5;
-    status = shr_q_addv_wait(q, vector, 2);
+    status = shr_q_addv_wait(q, vector, 2, SH_TUPLE_T);
     assert(status == SH_OK);
     vector[1].base = "test3";
     vector[1].len = 5;
-    status = shr_q_addv_timedwait(q, vector, 2, &ts);
+    status = shr_q_addv_timedwait(q, vector, 2, SH_TUPLE_T, &ts);
     assert(status == SH_OK);
     item = shr_q_remove(q, &item.buffer, &item.buf_size);
     assert(item.status == SH_OK);
@@ -1249,6 +1250,83 @@ void test_adaptive_lifo()
     free(item.buffer);
 }
 
+static void test_head(void)
+{
+    shr_q_s *q = NULL;
+    sq_item_s item = {0};
+    struct timespec added, before, after;
+    long id = 0, id1 = 0, id2 = 0;
+
+    shm_unlink("testq");
+    assert(shr_q_create(&q, "testq", 0, SQ_READWRITE) == SH_OK);
+    assert(shr_q_head(NULL, &added, &id) == SH_ERR_ARG);
+    assert(shr_q_head(q, NULL, &id) == SH_ERR_ARG);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    // the front item stays the same until it is removed
+    clock_gettime(CLOCK_REALTIME, &before);
+    assert(shr_q_add(q, "test1", 5) == SH_OK);
+    clock_gettime(CLOCK_REALTIME, &after);
+    assert(shr_q_add(q, "test2", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id1) == SH_OK);
+    assert(timespeccmp(&added, &before, >=) && timespeccmp(&added, &after, <=));
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    assert(shr_q_head(q, &added, NULL) == SH_OK);
+    assert(shr_q_count(q) == 2);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test1", 5) == 0);
+    assert(shr_q_head(q, &added, &id2) == SH_OK);
+    assert(id2 != id1);
+    assert(timespeccmp(&added, &after, >=));
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    // adaptive LIFO at level 0: every item is on the stack, the top is reported
+    assert(shr_q_limit_lifo(q, true) == SH_OK);
+    assert(shr_q_add(q, "test1", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id1) == SH_OK);
+    assert(shr_q_add(q, "test2", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id2) == SH_OK);
+    assert(id2 != id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test2", 5) == 0);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    // at level 2: the first two items are queued, later ones stacked, and
+    // the front of the queue is reported while it has items
+    assert(shr_q_level(q, 2) == SH_OK);
+    assert(shr_q_add(q, "test1", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id1) == SH_OK);
+    assert(shr_q_add(q, "test2", 5) == SH_OK);
+    assert(shr_q_add(q, "test3", 5) == SH_OK);
+    assert(shr_q_add(q, "test4", 5) == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test4", 5) == 0);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test3", 5) == 0);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id == id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK && memcmp(item.value, "test1", 5) == 0);
+    assert(shr_q_head(q, &added, &id) == SH_OK);
+    assert(id != id1);
+    item = shr_q_remove(q, &item.buffer, &item.buf_size);
+    assert(item.status == SH_OK);
+    assert(shr_q_head(q, &added, &id) == SH_ERR_EMPTY);
+
+    free(item.buffer);
+    assert(shr_q_destroy(&q) == SH_OK);
+}
+
+
 int main(void)
 {
     set_signal_handlers();
@@ -1294,6 +1372,7 @@ int main(void)
     test_expiration_discard();
     test_codel_algorithm();
     test_adaptive_lifo();
+    test_head();
 
     return 0;
 }

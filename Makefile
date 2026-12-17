@@ -2,10 +2,10 @@ SHELL = /bin/sh
 .SUFFIXES:
 .SUFFIXES: .c .o
 
-SUBDIRS		= src lib shrq_harness sharedq examples
-MKDIRS		= src lib shrq_harness sharedq
+SUBDIRS		= src lib shrq_harness shrmap_harness sharedq sharedmap examples
+MKDIRS		= src lib shrq_harness shrmap_harness sharedq sharedmap
 TESTDIRS	= src
-INSTDIRS	= include lib sharedq
+INSTDIRS	= include lib sharedq sharedmap
 EXDIRS		= examples
 
 all:
@@ -32,15 +32,6 @@ all64:
 	do \
 		cd $$i; \
 		$(MAKE) all64; \
-		cd ..; \
-	done
-
-all32:
-	@set -e
-	@for i in $(MKDIRS); \
-	do \
-		cd $$i; \
-		$(MAKE) all32; \
 		cd ..; \
 	done
 
@@ -117,5 +108,5 @@ examples:
 		cd ..; \
 	done
 
-.PHONY: all all64 all32 clean check install examples
+.PHONY: all all64 clean check install examples
 .PHONY: graviton2 graviton3 graviton4 graviton5

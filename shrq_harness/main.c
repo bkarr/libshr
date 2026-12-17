@@ -35,6 +35,7 @@ THE SOFTWARE.
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -80,6 +81,33 @@ static shr_q_s *queue;
 static int waiting = 0;
 static long msg_size = DEFAULT_SIZE;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+
+/*
+    -p: a peeker thread calls shr_q_head while the others run. Consumers record
+    each item they remove, with a removal sequence number drawn after the
+    remove; the peeker records each id it sees, with the sequence number before
+    its call. At the end every id peeked must be of an item removed, with the
+    same added time, and not one whose removal was numbered before the peek
+    began.
+*/
+typedef struct rec
+{
+    long uid;
+    long sec;
+    long nsec;
+    long seq;
+} rec_t;
+
+static bool peek = false;
+static bool one_handle = false;     // -1: every thread uses the creator's handle
+static volatile bool workers_done = false;
+static volatile unsigned long removed_seq = 0;
+static rec_t *removals;                 // one per item removed
+static volatile unsigned long nremovals = 0;
+static rec_t *peeks;
+static long npeeks = 0;
+static long empties = 0;
+#define MAX_PEEKS 4000000
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
 
@@ -120,13 +148,12 @@ void *validate_producer(
     }
 
 
-#ifdef MTHRD
     shr_q_s *q = queue;
-#else
-    shr_q_s *q = NULL;
-    sh_status_e status = shr_q_open(&q, QNAME, SQ_WRITE_ONLY);
-    assert(status == SH_OK);
-#endif
+    if (!one_handle) {
+        q = NULL;
+        sh_status_e status = shr_q_open(&q, QNAME, SQ_WRITE_ONLY);
+        assert(status == SH_OK);
+    }
     assert(wait() == 0);
     ptr = (unsigned long *)malloc(msg_size);
     assert(ptr);
@@ -138,9 +165,9 @@ void *validate_producer(
     }
     free(ptr);
     AAF(&verif, total);
-    #ifndef MTHRD
+    if (!one_handle) {
         shr_q_close(&q);
-    #endif
+    }
     return NULL;
 }
 
@@ -164,13 +191,12 @@ void *validate_consumer(
     }
 
 
-#ifdef MTHRD
     shr_q_s *q = queue;
-#else
-    shr_q_s *q = NULL;
-    sh_status_e status = shr_q_open(&q, QNAME, SQ_READ_ONLY);
-    assert(status == SH_OK);
-#endif
+    if (!one_handle) {
+        q = NULL;
+        sh_status_e status = shr_q_open(&q, QNAME, SQ_READ_ONLY);
+        assert(status == SH_OK);
+    }
     assert(wait() == 0);
     for (i = 0; i < iterations; ++i) {
         sq_item_s item = {.status = SH_ERR_EMPTY};
@@ -180,6 +206,12 @@ void *validate_consumer(
                 printf("remove failed %i\n", errno);
         }
         assert(item.value);
+        if (peek) {
+            long *hdr = (long *)item.timestamp;
+            unsigned long n = AAF(&nremovals, 1) - 1;
+            removals[n] = (rec_t){ .uid = hdr[2], .sec = hdr[0], .nsec = hdr[1],
+                                   .seq = AAF(&removed_seq, 1) };
+        }
         ptr = item.value;
         if (ptr) {
             total += *ptr;
@@ -187,10 +219,90 @@ void *validate_consumer(
         }
     }
     AAF(&output, total);
-#ifndef MTHRD
-    shr_q_close(&q);
-#endif
+    if (!one_handle) {
+        shr_q_close(&q);
+    }
     return NULL;
+}
+
+
+void *validate_peeker(
+    void *arg
+)   {
+    (void)arg;
+    shr_q_s *q = queue;
+    sh_status_e status;
+    if (!one_handle) {
+        q = NULL;
+        status = shr_q_open(&q, QNAME, SQ_READ_ONLY);
+        assert(status == SH_OK);
+    }
+    long repeats = 0;
+    assert(wait() == 0);
+    while (!workers_done) {
+        struct timespec added;
+        long id = 0;
+        long seq = removed_seq;
+        __sync_synchronize();
+        status = shr_q_head(q, &added, &id);
+        if (status == SH_ERR_EMPTY) {
+            empties++;
+            continue;
+        }
+        assert(status == SH_OK);
+        // every change of id, and every 16th repeat
+        bool changed = npeeks == 0 || peeks[npeeks - 1].uid != id;
+        if (npeeks < MAX_PEEKS && (changed || (++repeats & 15) == 0)) {
+            peeks[npeeks++] = (rec_t){ .uid = id, .sec = added.tv_sec,
+                                       .nsec = added.tv_nsec, .seq = seq };
+        }
+    }
+    if (!one_handle) {
+        shr_q_close(&q);
+    }
+    return NULL;
+}
+
+
+static int by_uid(
+    const void *a,
+    const void *b
+)   {
+    long x = ((rec_t *)a)->uid;
+    long y = ((rec_t *)b)->uid;
+    return (x > y) - (x < y);
+}
+
+
+static int check_peeks(
+    void
+)   {
+    long errors = 0;
+    long changes = 0;
+    qsort(removals, nremovals, sizeof(rec_t), by_uid);
+    for (long i = 0; i < npeeks; i++) {
+        rec_t *p = &peeks[i];
+        rec_t *r = bsearch(p, removals, nremovals, sizeof(rec_t), by_uid);
+        if (i > 0 && p->uid != peeks[i - 1].uid) {
+            changes++;
+        }
+        if (r == NULL) {
+            if (errors++ < 10) {
+                printf("peek %li: id %li is not an item removed\n", i, p->uid);
+            }
+        } else if (r->sec != p->sec || r->nsec != p->nsec) {
+            if (errors++ < 10) {
+                printf("peek %li: id %li time differs from the item's\n", i, p->uid);
+            }
+        } else if (r->seq <= p->seq) {
+            if (errors++ < 10) {
+                printf("peek %li: id %li was removed (%li) before the peek (%li)\n",
+                       i, p->uid, r->seq, p->seq);
+            }
+        }
+    }
+    printf("peeks=%li empty=%li changes=%li errors=%li\n", npeeks, empties, changes, errors);
+    return errors == 0;
 }
 
 
@@ -279,8 +391,19 @@ int main(
 
     (void)remove("/dev/shm/testq");
 
+    while (argc > 1 && (strcmp(argv[1], "-p") == 0 || strcmp(argv[1], "-1") == 0)) {
+        if (argv[1][1] == 'p') {
+            peek = true;
+        } else {
+            one_handle = true;
+        }
+        argv[1] = argv[0];
+        argv++;
+        argc--;
+    }
+
     if (argc < 4 || argc > 5) {
-        fprintf(stderr, "%s: <ncpus> <nthreads> <iterations> [<size>]\n",
+        fprintf(stderr, "%s: [-1] [-p] <ncpus> <nthreads> <iterations> [<size>]\n",
                 argv[0]);
         return 1;
     }
@@ -322,7 +445,13 @@ int main(
         if (result) {
             printf("unable to create queue, mutex, or cond\n");
         } else {
-            t = (pthread_t *)calloc(total, sizeof(pthread_t));
+            t = (pthread_t *)calloc(total + 1, sizeof(pthread_t));
+            if (peek) {
+                removals = calloc(total / 2 * iterations, sizeof(rec_t));
+                peeks = calloc(MAX_PEEKS, sizeof(rec_t));
+                assert(removals && peeks);
+                assert(!pthread_create(&t[total], NULL, validate_peeker, NULL));
+            }
             for (i = 0; i < cpu_count; ++i) {
                 for (j = 0; j < thread_count; j++) {
                     if (j % 2) {
@@ -346,7 +475,7 @@ int main(
                     }
                 }
             }
-            while (waiting < total)
+            while (waiting < total + (peek ? 1 : 0))
                 {};
             do {
                 rc  = nanosleep(&sleep, &sleep);
@@ -357,9 +486,23 @@ int main(
                 assert(!pthread_join(t[i], NULL));
             }
             clock_gettime(CLOCK_REALTIME, &end);
+            workers_done = true;
+            if (peek) {
+                assert(!pthread_join(t[total], NULL));
+            }
             printf("input SUM[0..%lu]=%lu output=%lu\n", input, verif, output);
             timespecsub(&end, &start, &diff);
             printf("time:  %lu.%04lu\n", diff.tv_sec, diff.tv_nsec / 100000);
+            if (verif != output) {
+                printf("FAILED: sums differ\n");
+                shr_q_destroy(&queue);
+                return 1;
+            }
+            if (peek && !check_peeks()) {
+                printf("FAILED\n");
+                shr_q_destroy(&queue);
+                return 1;
+            }
         }
         shr_q_destroy(&queue);
     }

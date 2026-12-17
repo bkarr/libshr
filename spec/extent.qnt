@@ -49,6 +49,30 @@ module extent {
   const MAXFILE: int         // largest file size posix_fallocate will allow
   const MAXEXT: int          // model bound on extents created per handle
 
+  // ---- growth policy of expand ----
+  //
+  // All zero / false / empty: expand as it is in src/shared_int.c, growing
+  // by exactly the pages the request needs.
+  //
+  // GROW_DIV:    0, or grow by the larger of the pages needed and
+  //              (current size / GROW_DIV)  -- geometric growth
+  // MAXSIZE:     array[ MAX_SIZE ], the size limit of the object; 0 for none
+  // CLAMP:       a geometric step that would pass MAXSIZE is cut back to
+  //              MAXSIZE, as long as the pages needed still fit
+  // FALLBACK:    if posix_fallocate fails for a geometric step, try again
+  //              with just the pages needed
+  // ALLOC_FIRST: the file is grown to the size this call computed before
+  //              that size is put in EXPAND_SIZE, so EXPAND_SIZE never names
+  //              a size the file does not have
+  // NEEDS:       pages needed per expansion by each writer thread (empty:
+  //              PG for all of them)
+  const GROW_DIV: int
+  const MAXSIZE: int
+  const CLAMP: bool
+  const FALLBACK: bool
+  const ALLOC_FIRST: bool
+  const NEEDS: List[int]
+
   // Both true: the model follows src/shared_int.c as it is now.
   // Set one to false to get the code as it was before that fix, which
   // reproduces the defect the fix removes.
@@ -74,6 +98,8 @@ module extent {
     nx: int,      // a ->next pointer that was read
     na: int,      // node_alloc
     target: int,  // expand: captured EXPAND_SIZE
+    want: int,    // expand: size this call computed
+    minw: int,    // expand: smallest size that satisfies the request
     prev: int,    // expand: array[ SIZE ] as read
     sprev: int,   // expand: expected value for the SIZE CAS
     slot: int,    // reader: slot index being accessed
@@ -92,6 +118,7 @@ module extent {
     exts: (int, int) -> Extent,
     procs: int -> Proc,
     nomem: int,             // operations that ended in SH_ERR_NOMEM
+    early: int,             // ... while growth by the pages needed was still possible
     faults: Set[str],       // kinds of memory-safety violation seen so far
   }
 
@@ -105,7 +132,7 @@ module extent {
   pure def hOf(p: int): int = if (p < NW) WRITERS[p] else READERS[p - NW]
 
   pure val IDLE: Proc = {
-    pc: "", ret: "", ve: 0, ext: 0, cur: 0, nw: 0, nx: 0, na: 0, target: 0,
+    pc: "", ret: "", ve: 0, ext: 0, cur: 0, nw: 0, nx: 0, na: 0, target: 0, want: 0, minw: 0,
     prev: 0, sprev: 0, slot: 0, hold: 0, head: 0, done: 0,
   }
 
@@ -142,6 +169,22 @@ module extent {
 
   pure def setE(s: State, h: int, e: int, v: Extent): State =
     { ...s, exts: s.exts.set((h, e), v) }
+
+  // pages needed per expansion by thread p
+  pure def pgOf(p: int): int = if (NEEDS.length() == 0) PG else NEEDS[p]
+
+  // the size expand asks for when the extent has cur slots and needs pg more
+  pure def growTo(cur: int, pg: int): int = {
+    val geo = if (GROW_DIV > 0 and cur / GROW_DIV > pg) cur + cur / GROW_DIV else cur + pg
+    if (CLAMP and MAXSIZE != 0 and geo > MAXSIZE and cur + pg <= MAXSIZE) MAXSIZE else geo
+  }
+
+  // SH_ERR_NOMEM from expand; counted as early if the true size plus the
+  // pages needed is within both limits
+  pure def failNomem(s: State, pg: int): State =
+    { ...s, nomem: s.nomem + 1,
+      early: if (s.size + pg <= MAXFILE and (MAXSIZE == 0 or s.size + pg <= MAXSIZE))
+               s.early + 1 else s.early }
 
   pure def canStep(s: State, p: int): bool = {
     val pc = s.procs.get(p).pc
@@ -215,20 +258,43 @@ module extent {
       // long prev = array[ SIZE ] << SZ_SHIFT
       s.touch(h, me.ext, 0).upd(p, { ...me, pc: "X3b", prev: s.size })
     else if (pc == "X3b")
+      // long size = calculate_realloc_size( extent, slots )
+      // if ( array[ MAX_SIZE ] != 0 && size > array[ MAX_SIZE ] ) return SH_ERR_NOMEM
+      val cur = ex(s, h, me.ext).slots
+      val want = growTo(cur, pgOf(p))
+      if (MAXSIZE != 0 and want > MAXSIZE)
+        s.failNomem(pgOf(p)).touch(h, me.ext, 0).upd(p, { ...me, pc: "L0" })
+      else
+        s.touch(h, me.ext, 0)
+          .upd(p, { ...me, pc: if (ALLOC_FIRST) "XA" else "XC", want: want, minw: cur + pgOf(p) })
+    else if (pc == "XA")
+      // (ALLOC_FIRST) posix_fallocate( base->fd, 0, size ) -- grow only
+      if (me.want <= MAXFILE)
+        { ...s, file: if (me.want > s.file) me.want else s.file }.upd(p, { ...me, pc: "XC" })
+      else if (FALLBACK and me.minw < me.want)
+        // size = the pages needed; try again
+        s.upd(p, { ...me, want: me.minw })
+      else
+        s.failNomem(pgOf(p)).upd(p, { ...me, pc: "L0" })
+    else if (pc == "XC")
       // if ( size > prev ) CAS( &array[ EXPAND_SIZE ], &prev, size )
-      val want = ex(s, h, me.ext).slots + PG
-      val s2 = if (want > me.prev and s.expand == me.prev) { ...s, expand: want } else s
+      val s2 = if (me.want > me.prev and s.expand == me.prev) { ...s, expand: me.want } else s
       s2.touch(h, me.ext, 0).upd(p, { ...me, pc: "X4" })
     else if (pc == "X4")
       // long target = array[ EXPAND_SIZE ]
-      s.touch(h, me.ext, 0).upd(p, { ...me, pc: "X4b", target: s.expand })
+      s.touch(h, me.ext, 0)
+        .upd(p, { ...me, pc: if (ALLOC_FIRST) "X5" else "X4b", target: s.expand })
     else if (pc == "X4b")
       // posix_fallocate( base->fd, 0, target ) -- grow only
-      if (me.target > MAXFILE)
-        { ...s, nomem: s.nomem + 1 }.upd(p, { ...me, pc: "L0" })
-      else
+      if (me.target <= MAXFILE)
         { ...s, file: if (me.target > s.file) me.target else s.file }
           .upd(p, { ...me, pc: "X5" })
+      else if (FALLBACK and me.minw < me.target and me.minw <= MAXFILE)
+        // posix_fallocate( base->fd, 0, the pages needed ); target = that
+        { ...s, file: if (me.minw > s.file) me.minw else s.file }
+          .upd(p, { ...me, pc: "X5", target: me.minw })
+      else
+        s.failNomem(pgOf(p)).upd(p, { ...me, pc: "L0" })
     else if (pc == "X5")
       // long sprev = array[ SIZE ]
       s.touch(h, me.ext, 0).upd(p, { ...me, pc: "X5b", sprev: s.size })
@@ -367,6 +433,7 @@ module extent {
         if (t._2 == 1) { slots: S0, next: 0, st: 1 } else NOEXT),
       procs: PIDS.mapBy(p => { ...IDLE, pc: "G" }),
       nomem: 0,
+      early: 0,
       faults: Set(),
     }
   }
@@ -438,6 +505,28 @@ module extent {
   /// The file was large enough that nothing failed with SH_ERR_NOMEM.
   val noNomem = s.nomem == 0
 
+  /// SH_ERR_NOMEM is returned only when the pages needed no longer fit.
+  val noEarlyNomem = s.early == 0
+
+  /// EXPAND_SIZE names a size the file has, except while a call is between
+  /// setting EXPAND_SIZE and growing the file.  If this fails, a failed
+  /// posix_fallocate has left EXPAND_SIZE ahead of the file for good.
+  val expandBacked = or {
+    s.expand <= s.file,
+    PIDS.exists(p => Set("X4", "X4b").contains(s.procs.get(p).pc)),
+  }
+
+  /// With ALLOC_FIRST, EXPAND_SIZE never names a size the file lacks.
+  val expandWithinFile = s.expand <= s.file
+
+  /// Witness (expected to fail): the object never reaches its limit.
+  val neverAtLimit = s.size < (if (MAXSIZE != 0 and MAXSIZE < MAXFILE) MAXSIZE else MAXFILE)
+
+  val growthSafety = and {
+    noFault, sizesConsistent, mappedWithinFile, extentListOk, accessorsExact,
+    noEarlyNomem, expandBacked,
+  }
+
   val safety = and {
     noFault, sizesConsistent, mappedWithinFile, extentListOk, accessorsExact,
   }
@@ -451,7 +540,9 @@ module extent {
 module ext_2proc {
   import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 2, ROPS = 0,
                 S0 = 3, PG = 1, MAXFILE = 6, MAXEXT = 5,
-                FIX_RANGE = true, FIX_RELEASE = true).*
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // one process writes and grows; in another process two reader threads share
@@ -459,14 +550,18 @@ module ext_2proc {
 module ext_writer_reader {
   import extent(WRITERS = [0], READERS = [1, 1], NH = 2, WOPS = 3, ROPS = 2,
                 S0 = 3, PG = 1, MAXFILE = 6, MAXEXT = 5,
-                FIX_RANGE = true, FIX_RELEASE = true).*
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // two threads sharing one handle, both growing the queue
 module ext_2thread {
   import extent(WRITERS = [0, 0], READERS = [], NH = 1, WOPS = 2, ROPS = 0,
                 S0 = 3, PG = 1, MAXFILE = 6, MAXEXT = 6,
-                FIX_RANGE = true, FIX_RELEASE = true).*
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // one process grows the queue; in a second process a writer thread and a
@@ -474,14 +569,18 @@ module ext_2thread {
 module ext_shared_handle {
   import extent(WRITERS = [0, 1], READERS = [1], NH = 2, WOPS = 4, ROPS = 1,
                 S0 = 3, PG = 1, MAXFILE = 7, MAXEXT = 6,
-                FIX_RANGE = true, FIX_RELEASE = true).*
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // growth hits the file size limit: SH_ERR_NOMEM
 module ext_nomem {
   import extent(WRITERS = [0, 1], READERS = [1], NH = 2, WOPS = 3, ROPS = 1,
                 S0 = 3, PG = 1, MAXFILE = 4, MAXEXT = 4,
-                FIX_RANGE = true, FIX_RELEASE = true).*
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // ---- the code before the fixes ----
@@ -490,26 +589,183 @@ module ext_nomem {
 module ext_2thread_before {
   import extent(WRITERS = [0, 0], READERS = [], NH = 1, WOPS = 2, ROPS = 0,
                 S0 = 3, PG = 1, MAXFILE = 6, MAXEXT = 6,
-                FIX_RANGE = false, FIX_RELEASE = false).*
+                FIX_RANGE = false, FIX_RELEASE = false,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // fails noUseAfterFree
 module ext_writer_reader_before {
   import extent(WRITERS = [0], READERS = [1, 1], NH = 2, WOPS = 3, ROPS = 2,
                 S0 = 3, PG = 1, MAXFILE = 6, MAXEXT = 5,
-                FIX_RANGE = false, FIX_RELEASE = false).*
+                FIX_RANGE = false, FIX_RELEASE = false,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // fails noUseAfterFree
 module ext_nomem_before {
   import extent(WRITERS = [0, 1], READERS = [1], NH = 2, WOPS = 3, ROPS = 1,
                 S0 = 3, PG = 1, MAXFILE = 4, MAXEXT = 4,
-                FIX_RANGE = false, FIX_RELEASE = false).*
+                FIX_RANGE = false, FIX_RELEASE = false,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }
 
 // fails noOutOfRange (counterexample at depth 118) and noUseAfterFree
 module ext_shared_handle_before {
   import extent(WRITERS = [0, 1], READERS = [1], NH = 2, WOPS = 4, ROPS = 1,
                 S0 = 3, PG = 1, MAXFILE = 7, MAXEXT = 6,
-                FIX_RANGE = false, FIX_RELEASE = false).*
+                FIX_RANGE = false, FIX_RELEASE = false,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
+}
+
+// ---------------------------------------------------------------------------
+// Geometric growth of expand.  GROW_DIV = 2 grows by half the current size
+// (the code would use a smaller fraction; the model needs the step to exceed
+// one page at these sizes).  Check with --invariant growthSafety.
+//
+// geo_*      the proposed expand: geometric step, cut back at MAX_SIZE, file
+//            grown before EXPAND_SIZE is set, retry with the pages needed
+// The others each leave one part out, or keep the present order of steps.
+// ---------------------------------------------------------------------------
+
+// two processes growing the same object, no limit reached
+module geo_2proc {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 3, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 13, MAXEXT = 5,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// two threads sharing a handle
+module geo_2thread {
+  import extent(WRITERS = [0, 0], READERS = [], NH = 1, WOPS = 3, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 13, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// one process grows; two reader threads share a handle in another
+module geo_writer_reader {
+  import extent(WRITERS = [0], READERS = [1, 1], NH = 2, WOPS = 4, ROPS = 2,
+                S0 = 4, PG = 1, MAXFILE = 13, MAXEXT = 5,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// size limit that a geometric step would pass (4 -> 6 -> 9 > 7)
+module geo_limit {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 20, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 7, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// posix_fallocate fails for the geometric step but not for the pages needed
+module geo_file {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 7, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// the same with two threads sharing a handle
+module geo_file_thread {
+  import extent(WRITERS = [0, 0], READERS = [], NH = 1, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 7, MAXEXT = 7,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// writers that need different numbers of pages, file limit reached
+module geo_needs {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 3, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 8, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = [1, 2]).*
+}
+
+// size limit, with a reader thread sharing a handle with a writer
+module geo_limit_reader {
+  import extent(WRITERS = [0, 1], READERS = [1], NH = 2, WOPS = 3, ROPS = 1,
+                S0 = 4, PG = 1, MAXFILE = 20, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 7, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// ---- variants that are expected to fail ----
+
+// fails noEarlyNomem: the geometric step passes MAX_SIZE and is refused
+module geo_no_clamp {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 20, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 7, CLAMP = false, FALLBACK = true,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// fails noEarlyNomem: posix_fallocate refuses the geometric step
+module geo_no_fallback {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 7, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = false,
+                ALLOC_FIRST = true, NEEDS = []).*
+}
+
+// present order of steps (EXPAND_SIZE set, then the file grown), no retry
+module geo_old_order {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 7, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
+}
+
+// present order of steps with the retry added
+module geo_old_order_fallback {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 7, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = false, NEEDS = []).*
+}
+
+// present order with the retry, writers needing different page counts
+module geo_old_order_needs {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 3, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 8, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 2, MAXSIZE = 0, CLAMP = true, FALLBACK = true,
+                ALLOC_FIRST = false, NEEDS = [1, 2]).*
+}
+
+// ---- expand as it is now, for comparison ----
+
+// present expand, writers needing different page counts, file limit reached
+module now_needs {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 3, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 6, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 0, MAXSIZE = 0, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = [1, 2]).*
+}
+
+// present expand with a size limit
+module now_limit {
+  import extent(WRITERS = [0, 1], READERS = [], NH = 2, WOPS = 4, ROPS = 0,
+                S0 = 4, PG = 1, MAXFILE = 20, MAXEXT = 6,
+                FIX_RANGE = true, FIX_RELEASE = true,
+                GROW_DIV = 0, MAXSIZE = 7, CLAMP = false, FALLBACK = false,
+                ALLOC_FIRST = false, NEEDS = []).*
 }

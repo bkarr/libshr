@@ -6,10 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.17.3
+Version: 0.19.0 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
 License: MIT
 
-**Planned:** `shared_map` - associative map of key/value pairs (not yet implemented)
+The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
 
 ## Build Commands
 
@@ -32,17 +32,20 @@ make clean
 
 ### Build Variants
 
-- `make all64` - 64-bit optimized build using x86 CAS/DWCAS instructions
-- `make all32` - 32-bit build
+- `make all64` - 64-bit optimized build (same as `make all`); architecture flags are chosen from `uname -m`
 - `make rh7` - RedHat 7 compatible build (uses gnu99 instead of gnu11)
-- `make debug` / `make debug64` - 64-bit debug build (no optimization)
-- `make debug32` - 32-bit debug build
+- `make graviton2` / `graviton3` / `graviton4` / `graviton5` - ARM64 builds tuned for that Graviton generation
+- `cd src && make debug` (or `debug64`) - compile the objects without optimization; there is no top-level debug target
+
+There are no separate 32-bit targets; `src/Makefile` adds `-m32` only when the host itself is i686.
 
 The build system creates:
 - `lib/libshr.a` - static library
 - `lib/libshr.so` - shared library
 - `sharedq/sharedq` - command-line queue management utility
-- `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness
+- `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness for the queue
+- `sharedmap/sharedmap` - command-line map utility (create, with `-f` for fail-when-full; destroy, list, add, put, get, remove, update, delete, attr, select, load, dump, whose output `load` reads back, and watch, which prints changes as they happen)
+- `shrmap_harness/shrmap_harness` - multi-threaded stress test harness for the map
 
 ## Testing
 
@@ -54,11 +57,13 @@ make check
 cd src && make checkq64      # Queue tests only
 cd src && make checkint64    # Internal memory tests only
 cd src && make checkshr64    # Shared memory tests only
+cd src && make checkmap64    # Map tests only
 ```
 Tests are located in `src/test/`:
 - `test_internal.c` - Tests internal memory allocation functions
 - `test_shared.c` - Tests base shared memory operations
 - `test_shrq.c` - Tests shared queue operations
+- `test_shrmap.c` - Tests shared map operations (single-threaded; its last test creates a map with a 4096 byte limit and depends on exactly 20 entries fitting, so it is sensitive to the size of the map header)
 
 ### Performance/Stress Testing
 ```bash
@@ -68,7 +73,20 @@ cd shrq_harness
 # Example: 4 writers, 4 readers, 530000 iterations each
 ./shrq_harness 8 1 530000
 ```
-The harness validates correct ordering by summing integer values and reports throughput.
+The harness validates correct ordering by summing integer values, prints `FAILED` and exits non-zero if the sums differ, and reports throughput. With `-1` every thread uses the creating handle instead of opening its own. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
+
+```bash
+cd shrmap_harness
+./shrmap_harness <threads> <keys> <iterations_per_thread> [<max_size>]
+
+./shrmap_harness 8 2000 200000            # unlimited map
+./shrmap_harness 8 20000 200000 4194304   # 4 MB limit, exercises eviction
+./shrmap_harness -f 8 20000 200000 4194304   # 4 MB limit, refuses when full
+./shrmap_harness -s 8 20000 200000        # plus a thread that scans repeatedly
+./shrmap_harness -w 8 2000 200000         # plus a thread that follows changes
+./shrmap_harness -1 -s -w 8 20000 200000  # every thread on one shared handle
+```
+Threads share one key set and add, put, remove and get at random. Values are derived from their key, so every value returned is checked; at the end the keys present, `shr_map_count` and inserts less removes must agree (the last is skipped when a limit makes the map evict, but kept with `-f`, which creates the map with `SM_FAIL_WHEN_FULL`). It prints `PASSED` or `FAILED` and exits non-zero on failure. With a limit it also prints the number of calls refused with `SH_ERR_NOMEM`, which is not a failure. With `-s`, every tenth key is added first and never removed, and a scanner thread runs full scans until the workers finish; each scan must return all of those keys (not checked when the map evicts) and only valid values. With `-w`, a watcher thread runs the feed loop (changes, mark, scan after the last mark, wait); at the end it must hold the latest token of every key in the map. With `ID_CNTR` in place of the mark this fails in about 2 runs in 5.
 
 ## Architecture
 
@@ -79,12 +97,20 @@ The harness validates correct ordering by summing integer values and reports thr
 - Supports arbitrary-sized items, vector operations, type metadata
 - Event notification system (queue empty, queue full, time limits, depth levels)
 - Signal-based notifications for blocking operations (real-time signal support)
+- `shr_q_head`: the added time and unique id of the oldest item, without removing it (age is `CLOCK_REALTIME` now less that time). The same id in two reads means nothing was removed from the front between them; ids are not consecutive, so they are not a count. In adaptive LIFO mode it reports the front of the item queue, or the top of the stack if every item is stacked. It reads the item's data slot header and is valid only if `HEAD_CNT` and `HEAD` (or `STACK_HD_CNT` and `STACK_HEAD`) are unchanged after an `ORDER_READS()` (`spec/queue_head_wm.qnt`)
 - Implemented using lock-free linked list in shared memory with atomic operations
+
+**shared_map** (`src/shared_map.c`, `include/shared_map.h`)
+- Hash map with arbitrary-sized keys and values, vector values with per-field types, and an optional size limit with eviction, or with refusal (`shr_map_create_mode` with `SM_FAIL_WHEN_FULL`)
+- Operations: `add` (fail if present), `put` (insert or replace), `update` / `delete` (conditional on a state token), `remove`, `get`, `scan` (one entry per call with a cursor, optionally by key prefix, by token, or keys only; returns the key in `item.key` / `item.klength`), `get_select` (part of one field), `get_attr` (field types and lengths), each with a vector form where it applies
+- Every value returned is a copy in the caller's buffer; there is no zero-copy access (see below for why)
+- Change notification: `shr_map_changes` (a count of changes), `shr_map_wait` (sleep until it differs, with an optional relative timeout), `shr_map_wake` (count a change without making one, to release waiters) and `shr_map_mark` (a token below every entry not yet published, the `after_token` for the next scan); the feed loop is documented above `shr_map_mark`. Always on: the harness showed no measurable cost
+- All of the above are lock-free except `shr_map_wait`, which sleeps by design. A get writes to shared memory only to raise and lower the count of calls in progress (and, when that count shows it is alone, to free retired indexes and raise the token mark)
 
 **shared memory management** (`src/shared_int.c`, `src/shared_int.h`)
 - Memory-mapped file management (`/dev/shm/` on Linux)
 - Lock-free memory allocation with bucket-based free lists
-- Dynamic expansion via `mremap()` for growing shared memory regions
+- Dynamic expansion without locks: `expand` grows the file with `posix_fallocate` (grow-only) and each handle maps a new extent. Growth is geometric, by at least 1/8 of the current size (`GROWTH_SHIFT`), cut back to the size limit if there is one, and falls back to just the pages needed if the larger size cannot be allocated. The file is grown before the size is put in `EXPAND_SIZE` (see `spec/extent.qnt`)
 - Extent-based memory tracking (linked list of mmapped regions)
 
 **shared utilities** (`src/shared.c`, `include/shared.h`)
@@ -98,6 +124,31 @@ The harness validates correct ordering by summing integer values and reports thr
 - Lock-free linked list of nodes, each node contains: next pointer, generation counter, event type, data slot reference
 - Data slots: variable-size allocation with header (timestamp, unique ID, type, vector count, length)
 
+**Map Layout** (layout version 4):
+- Header slots after `BASE`: current index, previous index (differs from current only while growing), hash seed (low 32 bits; bit 32 is the fail-when-full flag, set at create and never changed), list of retired indexes, count of calls in progress, eviction scan hand, growth retry mark, slots held by live pairs, change count (its first 4 bytes are a futex word: count << 1, bit 0 set while a waiter is asleep), token mark. The base slots `BUFFER` and `FREE_HEAD`..`FREE_TL_CNT` are used by maps too (buffer size, the index pool), so they are not spare
+- An index is a descriptor (bucket count, next index, segment size, segment slots) and one or more segments of buckets. It is normally one block, with the descriptor in the spare slots of its first bucket; a map at its size limit may build it from smaller free blocks
+- A bucket is 64 slots: bucket word (bitmap of slots in use plus frozen/done flags, version counter) and 20 two-word entries
+- An entry is (low: pair slot, size class, 14-bit hash tag, frozen/dead flags; high: token). Tokens come from `ID_CNTR` and are never reused
+- A pair is one allocated block: header (allocated size, token, hash, type and vector count, value length, key length), key, value. Pairs are immutable once published
+
+**Map Protocol** (rules R1-R6 and E1-E3 in `spec/shared_map.qnt`, repeated above the private functions in `shared_map.c`):
+- Publish a slot only by a DWCAS on the bucket word; the entry word decides an entry's value and its death (replace is one DWCAS; remove marks dead, clears the bit, empties the slot)
+- Readers copy, then validate that the entry word is unchanged; a key *mismatch* is also trusted only if the entry word is unchanged. Pairs are freed immediately, with no reader counts. This is why a pointer into a pair cannot be handed to a caller
+- A hit or a miss is acted on only after re-reading the bucket word
+- Scan (rules S1-S3): the cursor is a bucket position in reverse-bit order with the slot in its low 5 bits, so it stays valid as the index doubles (bucket b splits into adjacent positions b and b+n, and an entry keeps its slot number). Each entry is validated like a get, filtered by token from the entry word alone (tokens are never reused), and returned only after the bucket word is re-read. Each call is a short guarded call; nothing is held between calls. A key present throughout is returned at least once; duplicates are possible across growth or a remove and re-add
+- Growth doubles the index: freeze the old bucket word, freeze each entry, copy old slot i to slot i of its destination bucket, mark the bucket done. Any thread may help, and an operation that sees growth first migrates the old bucket for its key
+- Retired indexes go on a deferred list and are freed when a call that is ending finds itself the only call in progress. A process that dies inside a call leaves that count raised, and retired indexes are then never freed
+- Notification (`spec/map_notify_wm.qnt`): every change bumps the change count after its DWCAS has taken effect (in `map_store` after a publish or a replace, and in `retire_entry` for remove, delete and both evictions), and makes the futex wake call only if a waiter set the asleep bit. A waiter sets the bit with a CAS and sleeps on that exact value, so a change between its check and its sleep cannot be lost; while asleep it holds the handle's extent count but not the map-wide count of calls in progress. A writer draws its token before it publishes, so `ID_CNTR` is not a safe `after_token`: the call that ends alone reads `ID_CNTR` before its `AFS` and raises the token mark to it. The mark lags under constant overlapping calls or after a process dies inside a call; scans then return more, never less
+- Eviction (size-limited maps only): scan buckets from a shared hand, prefer entries of the request's size class or the two above, evict the lowest token (least recently written) of a small sample, and give its block straight to the evicting thread. A full bucket that cannot grow evicts its own lowest token. A map without a limit, or one created with `SM_FAIL_WHEN_FULL`, returns `SH_ERR_NOMEM` instead (the model's `EVICT = false`); a fail-when-full map grows its index whenever a bucket is full, without the `growth_pays` test
+- Pairs and index segments come from `alloc_exact_data`, which splits a larger free block and returns the remainder to the free lists. Blocks are never merged, so a limited map that has filled with small values cannot later store large ones
+
+**Threads and handles**:
+- A handle may be shared by any number of threads (README "Threads and handles"). Its only mutable fields are `current`, `prev`, `accessors` and `releasing`; everything else is set at open. `spec/extent_wm.qnt` models threads sharing a handle
+- Every read through `->current`, even of one header word, must be inside a guard (`guard_q_memory`, `guard_map_memory`, or the map's handle-only `hold_extents` / `drop_extents`): another thread on the same handle can grow the object and unmap the extent just read from `current` when it finds no other call on the handle. The map's empty-map checks and `shr_map_changes` / `mark` / `wake` once read it unguarded
+- Close and destroy must come after every other thread has finished with the handle; nothing counts them
+- Blocked calls (`shr_q_*_wait`, `shr_map_wait`) keep the handle's `accessors` raised, so the handle releases no old extents until they return
+- Both harnesses take `-1` (one shared handle); a missing guard on a single load is too narrow for them to hit
+
 **Memory Model**:
 - Lock-free operations use CAS (Compare-And-Swap) and DWCAS (Double-Word CAS)
 - ABA problem prevention via generation counters in DWCAS operations
@@ -105,10 +156,12 @@ The harness validates correct ordering by summing integer values and reports thr
 
 **Atomic Primitives** (defined in `src/shared_int.h`):
 - `CAS(mem, old, new)` - compare-and-swap
-- `DWCAS(mem, old, new)` - double-word compare-and-swap (128-bit on x86_64, 64-bit on 32-bit)
+- `DWCAS(mem, old, new)` - double-word compare-and-swap (128-bit, on x86_64 and ARM64)
 - `AFA(mem, v)` - atomic fetch-and-add
 - `AFS(mem, v)` - atomic fetch-and-sub
-- Two code paths: C11 atomics vs legacy GCC builtins (selected by `__STDC_NO_ATOMICS__`)
+- `ALOAD(mem)` - ordered (acquire) load of one word; every load of shared map state uses it
+- `ORDER_READS()` - makes later plain loads at least as new as earlier ones; brackets bulk reads such as `memcpy` of a pair
+- One code path on every architecture: the `__atomic_*` builtins with `__ATOMIC_ACQ_REL`
 
 ### Build System Structure
 
@@ -116,12 +169,14 @@ The harness validates correct ordering by summing integer values and reports thr
 Makefile              # Top-level: iterates through subdirs
 ├── src/Makefile      # Compiles .c → .o files, runs tests
 ├── lib/Makefile      # Creates libshr.a and libshr.so from objects
-├── sharedq/Makefile  # Builds CLI utility
-├── shrq_harness/Makefile  # Builds test harness
+├── sharedq/Makefile  # Builds queue CLI utility
+├── sharedmap/Makefile  # Builds map CLI utility
+├── shrq_harness/Makefile  # Builds queue test harness
+├── shrmap_harness/Makefile  # Builds map test harness
 └── examples/Makefile # Builds C++ and D examples
 ```
 
-Common flags: `-std=gnu11 -pedantic -Wall -fPIC -mcx16` (64-bit) or `-m32` (32-bit)
+Common flags: `-std=gnu11 -pedantic -Wall -fPIC`, plus architecture flags from `src/Makefile` (`-mcx16` on x86_64, `-march` / `-mcpu` on ARM64)
 
 ### Command-Line Interface
 
@@ -142,24 +197,33 @@ The `sharedq` utility provides queue operations from the shell:
 ./sharedq call <qname>                # Notify when removes block on empty queue
 ./sharedq level <qname> <depth>       # Set event depth level
 ./sharedq limit <qname> <seconds>     # Set time limit for timelimit event
+./sharedq head <qname>                # Age and id of the oldest item, and the count
 ```
 
 ## Platform Dependencies
 
 **Current platform support:**
-- Requires C11 atomics or GCC atomic builtins
-- 64-bit build depends on x86_64 and `cmpxchg16b` instruction (`-mcx16` flag)
+- Requires the GCC/Clang `__atomic_*` builtins, including a 128-bit compare-and-exchange (linked with `-latomic`)
+- x86_64: needs the `cmpxchg16b` instruction (`-mcx16` flag)
+- ARM64: generic builds use `-march=armv8-a -moutline-atomics` (LSE detected at run time); the Graviton targets set `-mcpu` / `-march` for that core
 - Uses POSIX shared memory (`/dev/shm/`), semaphores, real-time signals
 - Originally developed for little-endian (big-endian untested)
 
-**ARM/Graviton porting:**
-See `ARM_GRAVITON_PORTING_GUIDE.md` for detailed analysis of memory ordering issues when porting to ARM architecture. Current implementation uses `memory_order_relaxed` which works on x86 TSO but requires stronger ordering (acquire/release semantics) on ARM's relaxed memory model.
+**ARM/Graviton:**
+The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is correct on ARM's relaxed memory model and costs nothing extra on x86. Plain loads that must not go backwards relative to an earlier load are ordered with `ORDER_READS()` or `ALOAD()`. `docs/ARM_GRAVITON_PORTING_GUIDE.md` and `docs/ARM64_PORTING_PLAN.md` give the analysis behind this, and `spec/weak_mem.qnt` and `spec/shared_map_wm.qnt` model the queue and the map under an ARM-like memory model. The map has so far been run only on x86_64.
+
+## Formal Models
+
+`spec/` holds Quint models, described in `spec/README.md` with their results: the queue (`shared_q.qnt`), the queue under ARM weak memory (`weak_mem.qnt`, with node reuse through the free list and the LIFO stack `queue_reuse_wm.qnt`, and reading the head item's time and id while removes reuse its data slot `queue_head_wm.qnt`), the bucket allocator (`data_alloc.qnt`), extent growth (`extent.qnt`, and under ARM weak memory `extent_wm.qnt`), the map protocol including growth and eviction (`shared_map.qnt`), the map under ARM weak memory (`shared_map_wm.qnt`, its deferred release of retired indexes in `map_defer_wm.qnt`, and change notification with the token mark in `map_notify_wm.qnt`), the splitting allocator (`split_alloc.qnt`, and under ARM weak memory `split_alloc_wm.qnt`) and a proposed lock-free skiplist that has no C implementation yet (`shared_skiplist.qnt`, its configurations, rule-removed variants, eviction, range scans and node-pool free lists in `shared_skiplist_configs.qnt`, `shared_skiplist_configs2.qnt`, `shared_skiplist_variants.qnt`, `shared_skiplist_evict.qnt`, `shared_skiplist_scan.qnt` and `shared_skiplist_pool.qnt`, and under ARM weak memory `shared_skiplist_wm.qnt`, with its configurations in `shared_skiplist_wm_configs.qnt`, variants in `shared_skiplist_wm_variants.qnt` and `shared_skiplist_wm_put_variants.qnt`, and eviction and scans in `shared_skiplist_wm_evict.qnt`, `shared_skiplist_wm_evict_variants.qnt` and `shared_skiplist_wm_scan_variants.qnt`, crashes in `shared_skiplist_wm_crash.qnt` and node pools in `shared_skiplist_wm_pool.qnt`). Run with `quint run` (random simulation) or `quint verify --backend tlc` (exhaustive, with `--invariant safety`, or `--temporal progress` for lock-freedom in the skiplist models; only one at a time, they share a port). A TLC run that prints no state count checked nothing: Quint's translation fails silently once a file holds too many instances of a large model.
 
 ## Code Modification Guidelines
 
 - **Atomic operations:** All atomic primitives are centralized in `src/shared_int.h` via macros (CAS, DWCAS, AFA, AFS). Changes to memory ordering semantics should be made there.
 - **Memory layout versions:** The queue header uses a VERSION field. Structural changes to shared memory layout require version increment and migration logic.
 - **Lock-free invariants:** Modifications to queue operations must maintain lock-free progress guarantees and ABA counter semantics.
+- **Map protocol changes:** Change the model in `spec/shared_map.qnt` first and check it, including the rule-removed variants, before changing `shared_map.c`. The model only sees the interleavings its configurations allow (the key-mismatch rule R4b was missed until a configuration reused a freed pair for another key), so add a configuration for any new interleaving the code depends on.
+- **Map reads:** Any new read of shared map state must be an `ALOAD`, and anything read from a pair must be confirmed by re-reading the entry word before it is used as a length, returned, or treated as "not this key".
+- **Map layout:** Bump `MPVERSION` on any change to the header, bucket, entry or index descriptor. There is no migration: older maps are rejected on open.
 - **Shared memory expansion:** The library supports dynamic growth via `resize_extent()` and `expand()`. New allocations must be lock-free compatible.
 
 ## Features of shared_q
@@ -168,7 +232,7 @@ See `ARM_GRAVITON_PORTING_GUIDE.md` for detailed analysis of memory ordering iss
 - Configurable max queue depth (limited by semaphore count max)
 - Separate event listeners for: initial add, add-to-empty, remove-from-full, queue empty, depth levels, time limits
 - Blocked calls can use real-time signals for demand/pull processing
-- Timestamp tracking and idle time checking
+- Timestamp tracking and idle time checking, and the age and id of the oldest item (`shr_q_head`)
 - Optional discard of expired items based on time limit
 - CoDel and adaptive LIFO algorithms for traffic spike smoothing
 - Vector operations (add/remove multiple items atomically) with type metadata

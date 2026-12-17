@@ -1,7 +1,7 @@
 /*
 The MIT License (MIT)
 
-Copyright (c) 2015-2022 Bryan Karr
+Copyright (c) 2015-2023 Bryan Karr
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -42,15 +42,8 @@ THE SOFTWARE.
 #include "shared_int.h"
 
 
-#ifdef __x86_64__
 
 #define SHRQ "shrq"
-
-#else
-
-#define SHRQ "sq32"
-
-#endif
 
 
 // define functional flags
@@ -173,13 +166,11 @@ static sh_status_e format_as_queue(
     if ( rc < 0 ) {
 
         return SH_ERR_NOSUPPORT;
-
     }
 
     if ( max_depth == 0 ) {
 
         max_depth = SEM_VALUE_MAX;
-
     }
 
     array[ MAX_DEPTH ] = max_depth;
@@ -188,7 +179,6 @@ static sh_status_e format_as_queue(
     if ( rc < 0 ) {
 
         return SH_ERR_NOSUPPORT;
-
     }
 
     rc = sem_init( (sem_t*)&array[ EVNT_SEM ], 1, 0 );
@@ -196,7 +186,6 @@ static sh_status_e format_as_queue(
     if ( rc < 0 ) {
 
         return SH_ERR_NOSUPPORT;
-
     }
 
     // init event queue
@@ -224,7 +213,6 @@ static inline long calc_data_slots(
     if ( length & REM ) {
 
         space += 1;
-
     }
 
     return space;
@@ -244,11 +232,10 @@ static long copy_value(
     if ( q == NULL || value == NULL || length <= 0 ) {
 
         return 0;
-
     }
 
     long space = calc_data_slots( length );
-    update_buffer_size( q->current->array, space, sizeof(sq_vec_s) );
+    update_buffer_size( q->current->array, space, sizeof(sh_vec_s) );
     view_s view = alloc_data_slots( (shr_base_s*)q, space );
     long current = view.slot;
 
@@ -273,7 +260,7 @@ static long copy_value(
 
 static long calc_vector_slots(
 
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
     int vcnt            // count of vector array -- must be >= 2
 
 )   {
@@ -290,10 +277,8 @@ static long calc_vector_slots(
         // account for remainder
         if (vector[i].len & REM) {
 
-            space += 2;
-
+            space += 1;
         }
-
     }
 
     return space;
@@ -303,8 +288,9 @@ static long calc_vector_slots(
 static long copy_vector(
 
     shr_q_s *q,                     // pointer to queue struct -- not NULL
-    sq_vec_s *vector,               // pointer to vector of items -- not NULL
+    sh_vec_s *vector,               // pointer to vector of items -- not NULL
     int vcnt,                       // count of vector array -- must be >= 2
+    sh_type_e type,                 // type represented by vector
     struct timespec *curr_time      // timestamp for the data
 
 )   {
@@ -312,11 +298,10 @@ static long copy_vector(
     if ( q == NULL || vector == NULL || vcnt < 2 ) {
 
         return -1;
-
     }
 
     long space = calc_vector_slots( vector, vcnt );
-    update_buffer_size( q->current->array, space, vcnt * sizeof(sq_vec_s) );
+    update_buffer_size( q->current->array, space, vcnt * sizeof(sh_vec_s) );
     view_s view = alloc_data_slots( (shr_base_s*)q, space );
     long current = view.slot;
 
@@ -326,7 +311,7 @@ static long copy_vector(
         array[ current + TM_SEC ] = curr_time->tv_sec;
         array[ current + TM_NSEC ] = curr_time->tv_nsec;
         array[ current + UID ] = AFA( &array[ ID_CNTR ], 1);
-        array[ current + TYPE ] = SH_VECTOR_T;
+        array[ current + TYPE ] = type;
         array[ current + VEC_CNT ] = vcnt;
         array[ current + DATA_LENGTH ] = ( space - DATA_HDR ) << SZ_SHIFT;
         long slot = current;
@@ -335,11 +320,10 @@ static long copy_vector(
         for ( int i = 0; i < vcnt; i++ ) {
 
             if ( vector[i].type <= 0 ||
-                vector[i].len <= 0  ||
-                vector[i].base == NULL ) {
+                 vector[i].len <= 0  ||
+                 vector[i].base == NULL ) {
 
                 return -1;
-
             }
 
             array[ slot++ ] = vector[ i ].type;
@@ -350,7 +334,6 @@ static long copy_vector(
             if ( vector[ i ].len & REM ) {
 
                 slot++;
-
             }
         }
 
@@ -374,7 +357,6 @@ static void signal_arrival(
     if ( array[ LISTEN_SIGNAL ] == 0 || array[ LISTEN_PID ] == 0 ) {
 
         return;
-
     }
 
     int sval = -1;
@@ -401,7 +383,6 @@ static void signal_event(
     if ( array[ NOTIFY_PID ] == 0 || array[ NOTIFY_SIGNAL ] == 0 ) {
 
         return;
-
     }
 
     union sigval sv = { 0 };
@@ -420,7 +401,6 @@ static void signal_call(
     if ( array[ CALL_PID ] == 0 || array[ CALL_SIGNAL ] == 0 ) {
 
         return;
-
     }
 
     union sigval sv = { 0 };
@@ -550,7 +530,6 @@ static bool add_event(
     if ( event == SQ_EVNT_NONE || event_disabled( array, event ) ) {
 
         return false;
-
     }
 
     // insure event is a one shot by clearing subscription atomically
@@ -560,7 +539,6 @@ static bool add_event(
     if (!CAS( &array[ FLAGS ], &prev, prev & ~flag ) ) {
 
         return false;
-
     }
 
     // allocate queue node
@@ -568,7 +546,6 @@ static bool add_event(
     if ( view.slot == 0 ) {
 
         return false;
-
     }
 
     array = view.extent->array;
@@ -600,7 +577,6 @@ static void update_empty_timestamp(
         if ( DWCAS( (DWORD*) &array[ EMPTY_SEC ], (DWORD*) &last, next ) ) {
 
             break;
-
         }
 
         last = *(struct timespec *) &array[ EMPTY_SEC ];
@@ -647,7 +623,6 @@ static void post_process_enq(
 
         // queue emptied
         update_empty_timestamp( array );
-
     }
 
     bool need_signal = false;
@@ -657,32 +632,27 @@ static void post_process_enq(
         if ( set_flag( array, FLAG_ACTIVATED ) ) {
 
             need_signal |= add_event( q, SQ_EVNT_INIT );
-
         }
-
     }
 
     if ( count == 0 ) {
 
         need_signal |= add_event( q, SQ_EVNT_NONEMPTY );
-
     }
 
     if ( count == array[ MAX_DEPTH ] - 1 ) {
 
         need_signal |= add_event( q, SQ_EVNT_LIMIT );
-
     }
 
     if ( need_signal && is_monitored( array ) ) {
 
         signal_event( q );
-
     }
 
     // update last add timestamp
     struct timespec prev_time = *(struct timespec*) &array[ TS_SEC ];
-    DWCAS( (DWORD*) &array[ TS_SEC ], (DWORD*) &prev_time, curr_time );
+    (void) DWCAS( (DWORD*) &array[ TS_SEC ], (DWORD*) &prev_time, curr_time );
 }
 
 
@@ -716,7 +686,6 @@ static sh_status_e enq_data(
 
         free_data_slots( (shr_base_s*) q, data_slot );
         return SH_ERR_NOMEM;
-
     }
 
     long node = view.slot;
@@ -758,7 +727,6 @@ static sh_status_e enq(
     if ( q == NULL || value == NULL || length <= 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     struct timespec curr_time;
@@ -770,13 +738,11 @@ static sh_status_e enq(
     if ( data_slot == 0 ) {
 
         return SH_ERR_NOMEM;
-
     }
 
     if ( data_slot < HDR_END ) {
 
         return SH_ERR_STATE;
-
     }
 
     DWORD timestamp = { .low = curr_time.tv_sec, .high = curr_time.tv_nsec };
@@ -787,8 +753,9 @@ static sh_status_e enq(
 static sh_status_e enqv(
 
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
     int vcnt,           // count of vector array -- must be >= 2
+    sh_type_e type,     // data type represented by vector
     long *prev_count    // out: COUNT before this add
 
 )   {
@@ -796,7 +763,6 @@ static sh_status_e enqv(
     if ( q == NULL || vector == NULL || vcnt < 2 ) {
 
         return SH_ERR_ARG;
-
     }
 
     struct timespec curr_time;
@@ -804,24 +770,21 @@ static sh_status_e enqv(
 
     long data_slot;
     // allocate space and copy vector
-    data_slot = copy_vector( q, vector, vcnt, &curr_time );
+    data_slot = copy_vector( q, vector, vcnt, type, &curr_time );
 
     if ( data_slot < 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( data_slot == 0 ) {
 
         return SH_ERR_NOMEM;
-
     }
 
     if ( data_slot < HDR_END ) {
 
         return SH_ERR_STATE;
-
     }
 
     DWORD timestamp = { .low = curr_time.tv_sec, .high = curr_time.tv_nsec };
@@ -841,7 +804,6 @@ static long next_item(
     if ( view.slot == 0 ) {
 
         return 0;
-
     }
 
     long *array = view.extent->array;
@@ -850,7 +812,6 @@ static long next_item(
     if ( next == 0 ) {
 
         return 0;
-
     }
 
     if ( next == slot ) {
@@ -865,7 +826,6 @@ static long next_item(
     if ( view.slot == 0 ) {
 
         return 0;
-
     }
 
     array = view.extent->array;
@@ -873,7 +833,6 @@ static long next_item(
     if ( next < HDR_END ) {
 
         return 0;
-
     }
 
     return array[next + VALUE_OFFSET];
@@ -892,20 +851,17 @@ static bool item_exceeds_limit(
     if ( q == NULL || item_slot < HDR_END || timelimit == NULL ) {
 
         return false;
-
     }
 
     if ( timelimit->tv_sec == 0 && timelimit->tv_nsec == 0 ) {
 
         return false;
-
     }
 
     view_s view = insure_in_range( (shr_base_s*) q, item_slot );
     if ( view.slot != item_slot ) {
 
         return false;
-
     }
 
     long *array = view.extent->array;
@@ -926,7 +882,6 @@ static bool item_exceeds_delay(
     if ( q == NULL || item_slot < HDR_END || array == NULL ) {
 
         return false;
-
     }
 
     struct timespec current;
@@ -972,8 +927,7 @@ static void clear_empty_timestamp(
 
     while ( !DWCAS( (DWORD*) &array[ EMPTY_SEC ], (DWORD*) &last, next ) ) {
 
-        last = *(struct timespec *) &array[ EMPTY_SEC ];
-
+        last = *(struct timespec * volatile) &array[ EMPTY_SEC ];
     }
 }
 
@@ -988,14 +942,12 @@ static sh_status_e resize_buffer(
 
 )   {
 
-    long total = size + array[ data_slot + VEC_CNT ] * sizeof(sq_vec_s);
-
+    long total = size + array[ data_slot + VEC_CNT ] * sizeof(sh_vec_s);
     if ( *buffer && *buff_size < total ) {
 
         free( *buffer );
         *buffer = NULL;
         *buff_size = 0;
-
     }
 
     if ( *buffer == NULL ) {
@@ -1007,7 +959,6 @@ static sh_status_e resize_buffer(
 
             *buff_size = 0;
             return SH_ERR_NOMEM;
-
         }
     }
 
@@ -1042,7 +993,6 @@ static void initialize_item_vector(
             if ( item->vector[ i ].len & REM ) {
 
                 current += sizeof(long);
-
             }
         }
     }
@@ -1066,7 +1016,6 @@ static void copy_to_buffer(
 
         item->status = SH_ERR_NOMEM;
         return;
-
     }
 
     memcpy( *buffer, &array[ data_slot + 1 ], size );
@@ -1077,7 +1026,7 @@ static void copy_to_buffer(
     item->timestamp = *buffer;
     item->value = (uint8_t*) *buffer + ( ( DATA_HDR - 1 ) * sizeof(long) );
     item->vcount = array[ data_slot + VEC_CNT ];
-    item->vector = (sq_vec_s*) ( (uint8_t*) *buffer + size );
+    item->vector = (sh_vec_s*) ( (uint8_t*) *buffer + size );
 
     if ( item->vcount == 1 ) {
 
@@ -1119,7 +1068,6 @@ static long remove_top(
 
             memset( (void*) &array[ top ], 0, 2 << SZ_SHIFT );
             return top;
-
         }
     }
 
@@ -1143,6 +1091,17 @@ static long lifo_remove(
 
     }
 
+    /*
+     * gen and top are independent loads. On ARM top can come from an older
+     * write than gen: a node that left the stack and was reused and pushed
+     * again has the same slot number. Its value and next would then be
+     * read from its previous life, and the DWCAS below, which sees (top, gen)
+     * as current, would return an item already removed and lose the real
+     * one. ORDER_READS() makes the reads below at least as new as gen
+     * (spec/queue_reuse_wm.qnt, qrw_lifo_now).
+     */
+    ORDER_READS();
+
     view_s view = insure_in_range( (shr_base_s*) q, top );
     array = view.extent->array;
     long data_slot = array[ top + VALUE_OFFSET ];
@@ -1150,13 +1109,11 @@ static long lifo_remove(
     if ( data_slot == 0 ) {
 
         return 0;   // try again
-
     }
 
     if ( remove_top( q, top, gen ) == 0) {
 
         return 0;   // try again
-
     }
 
     // free queue node
@@ -1174,11 +1131,13 @@ static long fifo_remove(
     long *array = q->current->array;
     long gen = array[ HEAD_CNT ];
     long head = array[ HEAD ];
+    ORDER_READS();      // as in lifo_remove: next_item must not read a reused
+                        // head's previous life (qrw_fifo_now); the fence in
+                        // remove_front comes after the item has been read
 
     if ( head == array[ TAIL ] ) {
 
         return 0;   // try again
-
     }
 
     view_s view = insure_in_range( (shr_base_s*) q, head );
@@ -1188,13 +1147,11 @@ static long fifo_remove(
     if ( data_slot == 0 ) {
 
         return 0;   // try again
-
     }
 
     if ( remove_front( (shr_base_s*) q, head, gen, HEAD, TAIL ) == 0 ) {
 
         return 0;   // try again
-
     }
 
     // free queue node
@@ -1218,7 +1175,6 @@ static bool safely_copy_data(
     if ( view.slot == 0 ) {
 
         return false;
-
     }
 
     long *array = view.extent->array;
@@ -1228,7 +1184,6 @@ static bool safely_copy_data(
     if ( view.slot == 0 ) {
 
         return false;
-
     }
 
     array = view.extent->array;
@@ -1253,7 +1208,6 @@ static void post_process_deq(
     if ( is_codel_active( array ) && count == 1 ) {
 
         clear_empty_timestamp( array );
-
     }
 
     bool expired = is_discard_on_expire( array ) &&
@@ -1263,13 +1217,11 @@ static void post_process_deq(
     if ( count == 1 ) {
 
         need_signal |= add_event( q, SQ_EVNT_EMPTY );
-
     }
 
     if ( expired ) {
 
         need_signal |= add_event( q, SQ_EVNT_TIME );
-
     }
 
     if ( expired && is_discard_on_expire( array ) ) {
@@ -1281,15 +1233,12 @@ static void post_process_deq(
     } else {
 
         item->status = free_data_slots( (shr_base_s*) q, data_slot );
-
     }
 
     if ( need_signal && is_monitored( array ) ) {
 
         signal_event( q );
-
     }
-
 }
 
 
@@ -1358,7 +1307,6 @@ static sq_item_s deq(
 
                 release_prev_extents( (shr_base_s*) q );
                 return item;    // queue empty
-
             }
 
             data_slot = fifo_remove( q );
@@ -1366,14 +1314,12 @@ static sq_item_s deq(
         } else {
 
             data_slot = lifo_remove( q );
-
         }
     }
 
     if ( safely_copy_data( q, data_slot, &item, buffer, buff_size ) ) {
 
         post_process_deq( q, data_slot, &item );
-
     }
 
     release_prev_extents( (shr_base_s*) q );
@@ -1392,7 +1338,6 @@ static sq_event_e next_event(
     if ( view.slot == 0 ) {
 
         return SQ_EVNT_NONE;
-
     }
 
     long *array = view.extent->array;
@@ -1402,7 +1347,6 @@ static sq_event_e next_event(
     if ( view.slot == 0 ) {
 
         return SQ_EVNT_NONE;
-
     }
 
     array = view.extent->array;
@@ -1423,18 +1367,16 @@ static void check_for_level_event(
     if ( level <= 0 ) {
 
         return;
-
     }
 
-    if ( event_disabled( array, SQ_EVNT_LEVEL ) )
-    {
+    if ( event_disabled( array, SQ_EVNT_LEVEL ) ) {
+
         return;
     }
 
     if ( array[ COUNT ] >= level && add_event( q, SQ_EVNT_LEVEL ) ) {
 
         signal_event( q );
-
     }
 
     return;
@@ -1452,7 +1394,6 @@ static sh_status_e initialize_q_struct(
     if ( *q == NULL ) {
 
         return SH_ERR_NOMEM;
-
     }
 
     (*q)->current = calloc( 1, sizeof(extent_s) );
@@ -1461,7 +1402,6 @@ static sh_status_e initialize_q_struct(
         free( *q );
         *q = NULL;
         return SH_ERR_NOMEM;
-
     }
 
     (*q)->prev = (*q)->current;
@@ -1480,16 +1420,14 @@ static bool is_valid_queue(
 
     long *array = q->current->array;
 
-    if ( memcmp( &array[ TAG ], SHRQ, sizeof(SHRQ) - 1 ) != 0 ) {
+    if ( memcmp( &array[ OBJ ], SHRQ, sizeof(SHRQ) - 1 ) != 0 ) {
 
         return false;
-
     }
 
     if ( array[ VERSION ] != QVERSION ) {
 
         return false;
-
     }
 
     return true;
@@ -1506,21 +1444,18 @@ static sh_status_e release_semaphores(
     if ( rc < 0 ) {
 
         return SH_ERR_SYS;
-
     }
 
     rc = sem_destroy( (sem_t*) &(*q)->current->array[ ENQ_SEM ] );
     if ( rc < 0 ) {
 
         return SH_ERR_SYS;
-
     }
 
     rc = sem_destroy( (sem_t*) &(*q)->current->array[ EVNT_SEM ] );
     if ( rc < 0 ) {
 
         return SH_ERR_SYS;
-
     }
 
     return SH_OK;
@@ -1542,17 +1477,14 @@ static sh_status_e deq_gate_try(
             if ( is_call_monitored( array ) ) {
 
                 signal_call( q );
-
             }
 
             return SH_ERR_EMPTY;
-
         }
 
         if ( errno == EINVAL ) {
 
             return SH_ERR_STATE;
-
         }
     }
 
@@ -1580,7 +1512,6 @@ static sh_status_e deq_gate_blk(
 
             (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
             return SH_ERR_STATE;
-
         }
     }
 
@@ -1603,7 +1534,6 @@ static sh_status_e deq_gate_tm(
     if ( is_call_monitored( array ) ) {
 
         signal_call( q );
-
     }
 
     struct timespec ts;
@@ -1616,14 +1546,12 @@ static sh_status_e deq_gate_tm(
 
             (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
             return SH_ERR_EMPTY;
-
         }
 
         if ( errno == EINVAL ) {
 
             (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
             return SH_ERR_STATE;
-
         }
     }
 
@@ -1645,13 +1573,11 @@ static sh_status_e enq_gate_try(
         if ( errno == EAGAIN ) {
 
             return SH_ERR_LIMIT;
-
         }
 
         if ( errno == EINVAL ) {
 
             return SH_ERR_STATE;
-
         }
     }
 
@@ -1672,7 +1598,6 @@ static sh_status_e enq_gate_blk(
         if ( errno == EINVAL ) {
 
             return SH_ERR_STATE;
-
         }
     }
 
@@ -1697,13 +1622,11 @@ static sh_status_e enq_gate_tm(
         if ( errno == ETIMEDOUT ) {
 
             return SH_ERR_LIMIT;
-
         }
 
         if ( errno == EINVAL ) {
 
             return SH_ERR_STATE;
-
         }
     }
 
@@ -1724,7 +1647,6 @@ static sh_status_e deq_release_gate(
         if ( errno == EINVAL ) {
 
             return SH_ERR_STATE;
-
         }
     }
 
@@ -1745,11 +1667,115 @@ static sh_status_e enq_release_gate(
         if ( errno == EINVAL ) {
 
             return SH_ERR_STATE;
-
         }
     }
 
     return SH_OK;
+}
+
+
+/*
+    read the header of the first item of a list: the item queue (first is
+    HEAD, the dummy node before the first item) or the adaptive LIFO stack
+    (first is STACK_HEAD, the node holding the top item)
+
+    A remove takes the item with a DWCAS on ( first, counter ) and frees its
+    node and data slot only after that, and the counter changes on every
+    DWCAS. So if first and counter are unchanged after the header has been
+    read, the item was still in the list, its data slot not freed, and the
+    header is its own. The ORDER_READS() before the re-read is needed on ARM:
+    a header read from a reused data slot was written after the remove's
+    DWCAS, and once that write has been read the re-read must see the DWCAS
+    (spec/queue_head_wm.qnt, qhw_reuse_no_fence).
+
+    returns 1 with the header read, 0 if the list is empty, -1 if the list
+    changed while it was read (try again)
+*/
+static int read_first_item(
+
+    shr_q_s *q,                 // pointer to queue -- not NULL
+    long first,                 // HEAD or STACK_HEAD
+    long counter,               // HEAD_CNT or STACK_HD_CNT
+    bool stack,                 // first names the item's node, not the one before
+    struct timespec *added,     // out: time the item was added
+    long *id                    // out: unique id of the item
+
+)   {
+
+    long *array = q->current->array;
+    long gen = ALOAD( &array[ counter ] );
+    long top = ALOAD( &array[ first ] );
+    ORDER_READS();      // as in fifo_remove and lifo_remove
+    long node = top;
+
+    if ( stack ) {
+
+        if ( top == 0 ) {
+
+            return 0;
+        }
+
+    } else {
+
+        if ( top == ALOAD( &array[ TAIL ] ) ) {
+
+            return 0;
+        }
+
+        // the node after the dummy holds the first item
+        view_s view = insure_in_range( (shr_base_s*) q, top );
+
+        if ( view.slot == 0 ) {
+
+            return -1;
+        }
+
+        node = ALOAD( &view.extent->array[ top ] );
+
+        if ( node < HDR_END || node == top ) {
+
+            return -1;
+        }
+    }
+
+    view_s view = insure_in_range( (shr_base_s*) q, node + VALUE_OFFSET );
+
+    if ( view.slot == 0 ) {
+
+        return -1;
+    }
+
+    long data_slot = ALOAD( &view.extent->array[ node + VALUE_OFFSET ] );
+
+    if ( data_slot < HDR_END ) {
+
+        return -1;
+    }
+
+    view = insure_in_range( (shr_base_s*) q, data_slot + DATA_HDR - 1 );
+
+    if ( view.slot == 0 ) {
+
+        return -1;
+    }
+
+    long *data = view.extent->array;
+    struct timespec ts = {
+        .tv_sec = ALOAD( &data[ data_slot + TM_SEC ] ),
+        .tv_nsec = ALOAD( &data[ data_slot + TM_NSEC ] )
+    };
+    long uid = ALOAD( &data[ data_slot + UID ] );
+
+    ORDER_READS();
+
+    if ( ALOAD( &array[ counter ] ) != gen || ALOAD( &array[ first ] ) != top ) {
+
+        return -1;
+    }
+
+    *added = ts;
+    *id = uid;
+    return 1;
 }
 
 
@@ -1758,7 +1784,17 @@ static inline void guard_q_memory(
     shr_q_s *q          // pointer to queue
 
 )   {
+
     (void) AFA( &q->accessors, 1 );
+
+    /*
+     * A full fence, not just the acquire of the AFA: release_prev_extents
+     * reads accessors after reading base->current, and this call reads
+     * base->current after raising accessors. On ARM, without it, each side
+     * can see the other's old value and the releaser unmaps the extent this
+     * call is about to use (spec/extent_wm.qnt, ewm_2thread_small_rel_only).
+     */
+    ORDER_READS();
 }
 
 
@@ -1767,6 +1803,7 @@ static inline void unguard_q_memory(
     shr_q_s *q          // pointer to queue
 
 )   {
+
     (void) AFS( &q->accessors, 1 );
 }
 
@@ -1819,20 +1856,17 @@ extern sh_status_e shr_q_create(
     if ( q == NULL || name == NULL || max_depth > SEM_VALUE_MAX ) {
 
         return SH_ERR_ARG;
-
     }
 
     sh_status_e status = perform_name_validations( name, NULL );
     if ( status == SH_ERR_STATE ) {
 
         return SH_ERR_EXIST;
-
     }
 
     if ( status != SH_ERR_EXIST ) {
 
         return status;
-
     }
 
     status = create_base_object( (shr_base_s**) q, sizeof(shr_q_s), name, SHRQ,
@@ -1840,7 +1874,6 @@ extern sh_status_e shr_q_create(
     if ( status ) {
 
         return status;
-
     }
 
     status = format_as_queue( *q, max_depth, mode );
@@ -1848,7 +1881,6 @@ extern sh_status_e shr_q_create(
 
         free( *q );
         *q = NULL;
-
     }
 
     return status;
@@ -1891,27 +1923,23 @@ extern sh_status_e shr_q_open(
     if ( status ) {
 
         return status;
-
     }
 
     status = initialize_q_struct( q, mode );
     if ( status ) {
 
         return status;
-
     }
 
     status = map_shared_memory( (shr_base_s**) q, name, size );
     if ( status ) {
 
         return status;
-
     }
 
     if ( is_valid_queue( *q ) ) {
 
         return SH_OK;
-
     }
 
     shr_q_close( q );
@@ -1923,7 +1951,8 @@ extern sh_status_e shr_q_open(
     shr_q_close -- close shared memory queue
 
     Closes shared queue and releases associated memory.  The pointer to the
-    queue instance will be NULL on return.
+    queue instance will be NULL on return.  If threads share the handle, call
+    it only after every other thread has finished with it.
 
     returns sh_status_e:
 
@@ -1939,7 +1968,6 @@ extern sh_status_e shr_q_close(
     if ( q == NULL || *q == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     close_base( (shr_base_s*) *q );
@@ -1957,6 +1985,8 @@ extern sh_status_e shr_q_close(
     Unlink shared queue and releases associated memory and resources.  The
     pointer to the queue instance will be NULL on return. Shared queue will not
     be available or usable to other processes.
+    If threads share the handle, call it only after every other thread has
+    finished with it.
 
     returns sh_status_e:
 
@@ -1973,7 +2003,6 @@ extern sh_status_e shr_q_destroy(
     if ( q == NULL || *q == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     release_prev_extents( (shr_base_s*) *q );
@@ -1984,7 +2013,6 @@ extern sh_status_e shr_q_destroy(
         free( *q );
         *q = NULL;
         return status;
-
     }
 
     status = release_mapped_memory( (shr_base_s**) q );
@@ -2022,7 +2050,6 @@ extern sh_status_e shr_q_monitor(
     if ( q == NULL || signal < 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -2034,7 +2061,6 @@ extern sh_status_e shr_q_monitor(
     if ( signal == 0 ) {
 
         pid = 0;
-
     }
 
     if ( CAS( &array[ NOTIFY_PID ], &prev, pid ) ) {
@@ -2042,7 +2068,6 @@ extern sh_status_e shr_q_monitor(
         array[ NOTIFY_SIGNAL ] = signal;
         unguard_q_memory( q );
         return SH_OK;
-
     }
 
     unguard_q_memory( q );
@@ -2076,7 +2101,6 @@ extern sh_status_e shr_q_listen(
     if ( q == NULL || signal < 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -2088,7 +2112,6 @@ extern sh_status_e shr_q_listen(
     if ( signal == 0 ) {
 
         pid = 0;
-
     }
 
     if ( CAS( &array[ LISTEN_PID ], &prev, pid ) ) {
@@ -2096,7 +2119,6 @@ extern sh_status_e shr_q_listen(
         array[ LISTEN_SIGNAL ] = signal;
         unguard_q_memory( q );
         return SH_OK;
-
     }
 
     unguard_q_memory( q );
@@ -2130,7 +2152,6 @@ extern sh_status_e shr_q_call(
     if ( q == NULL || signal < 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -2142,7 +2163,6 @@ extern sh_status_e shr_q_call(
     if ( signal == 0 ) {
 
         pid = 0;
-
     }
 
     if ( CAS( &array[ CALL_PID ], &prev, pid ) ) {
@@ -2150,7 +2170,6 @@ extern sh_status_e shr_q_call(
         array[ CALL_SIGNAL ] = signal;
         unguard_q_memory( q );
         return SH_OK;
-
     }
 
     unguard_q_memory( q );
@@ -2182,13 +2201,11 @@ extern sh_status_e shr_q_add(
     if ( q == NULL || value == NULL || length <= 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( !( q->mode & SQ_WRITE_ONLY ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     guard_q_memory( q );
@@ -2198,18 +2215,16 @@ extern sh_status_e shr_q_add(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     long prev_count = 0;
-    status = enq( q, value, length, SH_STRM_T, &prev_count );
+    status = enq( q, value, length, SH_OBJ_T, &prev_count );
 
     if ( status ) {
 
         enq_release_gate( q );
         unguard_q_memory( q );
         return status;
-
     }
 
     status = deq_release_gate( q );
@@ -2253,13 +2268,11 @@ extern sh_status_e shr_q_add_wait(
     if ( q == NULL || value == NULL || length <= 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( !( q->mode & SQ_WRITE_ONLY ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     guard_q_memory( q );
@@ -2269,18 +2282,16 @@ extern sh_status_e shr_q_add_wait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     long prev_count = 0;
-    status = enq( q, value, length, SH_STRM_T, &prev_count );
+    status = enq( q, value, length, SH_OBJ_T, &prev_count );
 
     if ( status != SH_OK ) {
 
         enq_release_gate( q );
         unguard_q_memory( q );
         return status;
-
     }
 
     status = deq_release_gate( q );
@@ -2288,7 +2299,6 @@ extern sh_status_e shr_q_add_wait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     signal_arrival( q, prev_count );
@@ -2327,13 +2337,11 @@ extern sh_status_e shr_q_add_timedwait(
     if ( q == NULL || value == NULL || length <= 0 || timeout == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( !( q->mode & SQ_WRITE_ONLY ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     guard_q_memory( q );
@@ -2343,17 +2351,15 @@ extern sh_status_e shr_q_add_timedwait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     long prev_count = 0;
-    status = enq( q, value, length, SH_STRM_T, &prev_count );
+    status = enq( q, value, length, SH_OBJ_T, &prev_count );
     if ( status ) {
 
         enq_release_gate( q );
         unguard_q_memory( q );
         return status;
-
     }
 
     status = deq_release_gate( q );
@@ -2361,7 +2367,6 @@ extern sh_status_e shr_q_add_timedwait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     signal_arrival( q, prev_count );
@@ -2389,21 +2394,20 @@ extern sh_status_e shr_q_add_timedwait(
 extern sh_status_e shr_q_addv(
 
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt            // count of vector array -- must be >= 1
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
+    int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr      // type represented by vector
 
 )   {
 
     if ( q == NULL || vector == NULL || vcnt < 1 ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( !( q->mode & SQ_WRITE_ONLY ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     guard_q_memory( q );
@@ -2413,7 +2417,6 @@ extern sh_status_e shr_q_addv(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     long prev_count = 0;
@@ -2423,7 +2426,7 @@ extern sh_status_e shr_q_addv(
 
     } else {
 
-        status = enqv( q, vector, vcnt, &prev_count );
+        status = enqv( q, vector, vcnt, repr, &prev_count );
 
     }
 
@@ -2432,7 +2435,6 @@ extern sh_status_e shr_q_addv(
         enq_release_gate( q );
         unguard_q_memory( q );
         return status;
-
     }
 
     status = deq_release_gate( q );
@@ -2440,7 +2442,6 @@ extern sh_status_e shr_q_addv(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     signal_arrival( q, prev_count );
@@ -2467,21 +2468,20 @@ extern sh_status_e shr_q_addv(
 extern sh_status_e shr_q_addv_wait(
 
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt            // count of vector array -- must be >= 1
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
+    int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr      // type represented by vector
 
 )   {
 
     if ( q == NULL || vector == NULL || vcnt < 1 ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( !( q->mode & SQ_WRITE_ONLY ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     guard_q_memory( q );
@@ -2491,7 +2491,6 @@ extern sh_status_e shr_q_addv_wait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     long prev_count = 0;
@@ -2501,7 +2500,7 @@ extern sh_status_e shr_q_addv_wait(
 
     } else {
 
-        status = enqv( q, vector, vcnt, &prev_count );
+        status = enqv( q, vector, vcnt, repr, &prev_count );
 
     }
 
@@ -2510,7 +2509,6 @@ extern sh_status_e shr_q_addv_wait(
         enq_release_gate( q );
         unguard_q_memory( q );
         return status;
-
     }
 
     status = deq_release_gate( q );
@@ -2518,7 +2516,6 @@ extern sh_status_e shr_q_addv_wait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     signal_arrival( q, prev_count );
@@ -2549,8 +2546,9 @@ extern sh_status_e shr_q_addv_wait(
 extern sh_status_e shr_q_addv_timedwait(
 
     shr_q_s *q,                 // pointer to queue struct -- not NULL
-    sq_vec_s *vector,           // pointer to vector of items -- not NULL
+    sh_vec_s *vector,           // pointer to vector of items -- not NULL
     int vcnt,                   // count of vector array -- must be >= 1
+    sh_type_e repr,             // type represented by vector
     struct timespec *timeout    // timeout value -- not NULL
 
 )   {
@@ -2558,13 +2556,11 @@ extern sh_status_e shr_q_addv_timedwait(
     if ( q == NULL || vector == NULL || vcnt < 1 || timeout == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( !( q->mode & SQ_WRITE_ONLY ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     guard_q_memory( q );
@@ -2574,7 +2570,6 @@ extern sh_status_e shr_q_addv_timedwait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     long prev_count = 0;
@@ -2584,7 +2579,7 @@ extern sh_status_e shr_q_addv_timedwait(
 
     } else {
 
-        status = enqv( q, vector, vcnt, &prev_count );
+        status = enqv( q, vector, vcnt, repr, &prev_count );
 
     }
 
@@ -2593,7 +2588,6 @@ extern sh_status_e shr_q_addv_timedwait(
         enq_release_gate( q );
         unguard_q_memory( q );
         return status;
-
     }
 
     status = deq_release_gate( q );
@@ -2601,7 +2595,6 @@ extern sh_status_e shr_q_addv_timedwait(
 
         unguard_q_memory( q );
         return status;
-
     }
 
     signal_arrival( q, prev_count );
@@ -2652,13 +2645,11 @@ extern sq_item_s shr_q_remove(
          ( *buffer != NULL && *buff_size <= 0 ) ) {
 
         return (sq_item_s) { .status = SH_ERR_ARG };
-
     }
 
     if ( !( q->mode & SQ_READ_ONLY ) ) {
 
         return (sq_item_s) { .status = SH_ERR_STATE };
-
     }
 
     sq_item_s item = { 0 };
@@ -2671,7 +2662,6 @@ extern sq_item_s shr_q_remove(
         if ( item.status ) {
 
             break;
-
         }
 
         item = deq( q, buffer, buff_size );
@@ -2684,15 +2674,12 @@ extern sq_item_s shr_q_remove(
             } else {
 
                 item.status = enq_release_gate( q );
-
             }
 
             break;
-
         }
 
         enq_release_gate( q );
-    
     }
 
     unguard_q_memory( q );
@@ -2731,6 +2718,7 @@ extern sq_item_s shr_q_remove_wait(
     void **buffer,          // address of buffer pointer -- not NULL
 
     size_t *buff_size       // pointer to size of buffer -- not NULL
+
 )   {
 
     if ( q == NULL ||
@@ -2739,13 +2727,11 @@ extern sq_item_s shr_q_remove_wait(
          ( *buffer != NULL && *buff_size <= 0 ) ) {
 
         return (sq_item_s) { .status = SH_ERR_ARG };
-
     }
 
     if ( !( q->mode & SQ_READ_ONLY ) ) {
 
         return (sq_item_s) { .status = SH_ERR_STATE };
-
     }
 
     sq_item_s item = { 0 };
@@ -2758,7 +2744,6 @@ extern sq_item_s shr_q_remove_wait(
         if ( item.status ) {
 
             break;
-
         }
 
         item = deq( q, buffer, buff_size );
@@ -2771,15 +2756,12 @@ extern sq_item_s shr_q_remove_wait(
             } else {
 
                 item.status = enq_release_gate( q );
-
             }
 
             break;
-
         }
 
         enq_release_gate( q );
-    
     }
 
     unguard_q_memory( q );
@@ -2830,13 +2812,11 @@ extern sq_item_s shr_q_remove_timedwait(
          timeout == NULL ) {
 
         return (sq_item_s) { .status = SH_ERR_ARG };
-
     }
 
     if ( !( q->mode & SQ_READ_ONLY ) ) {
 
         return (sq_item_s) { .status = SH_ERR_STATE };
-
     }
 
     sq_item_s item = { 0 };
@@ -2849,7 +2829,6 @@ extern sq_item_s shr_q_remove_timedwait(
         if ( item.status ) {
 
             break;
-
         }
 
         item = deq( q, buffer, buff_size );
@@ -2862,15 +2841,12 @@ extern sq_item_s shr_q_remove_timedwait(
             } else {
 
                 item.status = enq_release_gate( q );
-
             }
 
             break;
-
         }
 
         enq_release_gate( q );
-
     }
 
     unguard_q_memory( q );
@@ -2892,7 +2868,6 @@ extern sq_event_e shr_q_event(
     if ( q == NULL ) {
 
         return SQ_EVNT_NONE;
-
     }
 
     guard_q_memory( q );
@@ -2905,7 +2880,6 @@ extern sq_event_e shr_q_event(
 
         unguard_q_memory( q );
         return event;
-
     }
 
     long gen = array[ EVENT_HD_CNT ];
@@ -2920,7 +2894,6 @@ extern sq_event_e shr_q_event(
             // free queue node
             add_end( (shr_base_s*) q, head, FREE_TAIL );
             break;
-
         }
 
         gen = array[ EVENT_HD_CNT ];
@@ -2946,10 +2919,10 @@ extern sq_event_e shr_q_event_timedwait(
     struct timespec *timeout    // timeout value -- not NULL
 
 )   {
+
     if ( q == NULL ) {
 
         return SQ_EVNT_NONE;
-
     }
 
     guard_q_memory( q );
@@ -2968,11 +2941,8 @@ extern sq_event_e shr_q_event_timedwait(
 
             unguard_q_memory( q );
             return event;
-
         }
-
     }
-
 
     long gen = array[ EVENT_HD_CNT ];
     long head = array[ EVENT_HEAD ];
@@ -2987,7 +2957,6 @@ extern sq_event_e shr_q_event_timedwait(
             // free queue node
             add_end( (shr_base_s*) q, head, FREE_TAIL );
             break;
-
         }
 
         gen = array[ EVENT_HD_CNT ];
@@ -3034,7 +3003,6 @@ extern bool shr_q_exceeds_idle_time(
     if ( q == NULL ) {
 
         return false;
-
     }
 
     guard_q_memory( q );
@@ -3048,28 +3016,24 @@ extern bool shr_q_exceeds_idle_time(
 
         unguard_q_memory( q );
         return true;
-
     }
 
     if ( curr_time.tv_sec - array[ TS_SEC ] < lim_secs ) {
 
         unguard_q_memory( q );
         return false;
-
     }
 
     if ( curr_time.tv_nsec - array[ TS_NSEC ] > lim_nsecs ) {
 
         unguard_q_memory( q );
         return true;
-
     }
 
     if ( curr_time.tv_nsec - array[ TS_NSEC ] < lim_nsecs ) {
 
         unguard_q_memory( q );
         return false;
-
     }
 
     unguard_q_memory( q );
@@ -3090,7 +3054,6 @@ extern long shr_q_count(
     if ( q == NULL ) {
 
         return -1;
-
     }
 
     guard_q_memory( q );
@@ -3116,7 +3079,6 @@ extern size_t shr_q_buffer(
     if ( q == NULL ) {
 
         return 0;
-
     }
 
     guard_q_memory( q );
@@ -3131,7 +3093,7 @@ extern size_t shr_q_buffer(
 
 /*
     shr_q_level -- sets value for queue depth level event generation and for
-        adaptive LIFO
+    adaptive LIFO
 
     returns sh_status_e:
 
@@ -3149,7 +3111,6 @@ extern sh_status_e shr_q_level(
     if ( q == NULL || level <= 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -3158,7 +3119,7 @@ extern sh_status_e shr_q_level(
     long *array = extent->array;
     long prev = array[ LEVEL ];
 
-    CAS( &array[ LEVEL ], &prev, level );
+    (void) CAS( &array[ LEVEL ], &prev, level );
 
     unguard_q_memory( q );
     return SH_OK;
@@ -3186,7 +3147,6 @@ extern sh_status_e shr_q_timelimit(
     if ( q == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -3231,13 +3191,11 @@ extern sh_status_e shr_q_clean(
     if ( q == NULL || timelimit == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     if ( !( q->mode & SQ_READ_ONLY ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     sh_status_e status;
@@ -3254,7 +3212,6 @@ extern sh_status_e shr_q_clean(
             if ( status == SH_ERR_EMPTY ) {
 
                 status = SH_OK;
-
             }
 
             unguard_q_memory( q );
@@ -3268,7 +3225,6 @@ extern sh_status_e shr_q_clean(
         if ( head == array[ TAIL ] ) {
 
             break;
-
         }
 
         view_s view = insure_in_range( (shr_base_s*) q, head );
@@ -3278,7 +3234,6 @@ extern sh_status_e shr_q_clean(
         if ( data_slot == 0 ) {
 
             break;
-
         }
 
         // insure data is accessible
@@ -3286,7 +3241,6 @@ extern sh_status_e shr_q_clean(
         if ( view.slot == 0 ) {
 
             break;
-
         }
 
         clock_gettime( CLOCK_REALTIME, &curr_time );
@@ -3294,16 +3248,14 @@ extern sh_status_e shr_q_clean(
         if ( !item_exceeds_limit( q, data_slot, timelimit, &curr_time ) ) {
 
             break;
-
         }
 
         if ( remove_front( (shr_base_s*) q, head, gen, HEAD, TAIL ) == 0 ) {
 
             break;
-
         }
 
-        (void) AFS( &array[COUNT], 1 );
+        (void) AFS( &array[ COUNT ], 1 );
 
         // free queue node
         add_end( (shr_base_s*) q, head, FREE_TAIL );
@@ -3314,7 +3266,6 @@ extern sh_status_e shr_q_clean(
 
             unguard_q_memory( q );
             return status;
-
         }
     }
 
@@ -3346,7 +3297,6 @@ extern sh_status_e shr_q_last_empty(
     if ( q == NULL || timestamp == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -3357,11 +3307,78 @@ extern sh_status_e shr_q_last_empty(
 
         unguard_q_memory( q );
         return SH_ERR_EMPTY;
-
     }
 
     *timestamp = *(struct timespec *) &array[ EMPTY_SEC ];
     unguard_q_memory( q );
+    return SH_OK;
+}
+
+
+/*
+    shr_q_head -- time and unique id of the oldest item on the queue
+
+    Reads the item at the front of the item queue without removing it: the
+    oldest item, so its age is the current time (CLOCK_REALTIME, the clock
+    that stamps items) less added. In adaptive LIFO mode, items added while
+    the depth was at or above the level are kept on a stack and removed first;
+    the item reported is still the front of the queue, and only if every item
+    is on the stack is it the top of the stack, the newest.
+
+    Two reads that return the same id saw the same item at the front: nothing
+    was removed from the front between them. Ids are unique but not
+    consecutive, so their difference is not a count of items.
+
+    returns sh_status_e:
+
+    SH_OK           on success
+    SH_ERR_ARG      if q or added is NULL
+    SH_ERR_EMPTY    if the queue is empty
+*/
+extern sh_status_e shr_q_head(
+
+    shr_q_s *q,                 // pointer to queue struct -- not NULL
+    struct timespec *added,     // set to the time the item was added -- not NULL
+    long *id                    // set to the unique id of the item, or NULL
+
+)   {
+
+    if ( q == NULL || added == NULL ) {
+
+        return SH_ERR_ARG;
+    }
+
+    guard_q_memory( q );
+
+    struct timespec ts;
+    long uid = 0;
+    int found;
+
+    do {
+
+        found = read_first_item( q, HEAD, HEAD_CNT, false, &ts, &uid );
+
+        if ( found == 0 ) {
+
+            found = read_first_item( q, STACK_HEAD, STACK_HD_CNT, true, &ts, &uid );
+        }
+
+    } while ( found < 0 );
+
+    unguard_q_memory( q );
+
+    if ( found == 0 ) {
+
+        return SH_ERR_EMPTY;
+    }
+
+    *added = ts;
+
+    if ( id != NULL ) {
+
+        *id = uid;
+    }
+
     return SH_OK;
 }
 
@@ -3387,7 +3404,6 @@ extern sh_status_e shr_q_discard(
     if (q == NULL) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -3399,7 +3415,6 @@ extern sh_status_e shr_q_discard(
     } else {
 
         clear_flag(q->current->array, FLAG_DISCARD_EXPIRED);
-
     }
 
     unguard_q_memory( q );
@@ -3421,7 +3436,6 @@ extern bool shr_q_will_discard(
     if ( q == NULL ) {
 
         return false;
-
     }
 
     guard_q_memory( q );
@@ -3456,7 +3470,6 @@ extern sh_status_e shr_q_limit_lifo(
     if ( q == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -3468,7 +3481,6 @@ extern sh_status_e shr_q_limit_lifo(
     } else {
 
         clear_flag( q->current->array, FLAG_LIFO_ON_LEVEL );
-
     }
 
     unguard_q_memory( q );
@@ -3490,7 +3502,6 @@ extern bool shr_q_will_lifo(
     if ( q == NULL ) {
 
         return false;
-
     }
 
     guard_q_memory( q );
@@ -3524,7 +3535,6 @@ extern sh_status_e shr_q_subscribe(
     if ( q == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     long flag = get_event_flag( event );
@@ -3533,7 +3543,6 @@ extern sh_status_e shr_q_subscribe(
     if ( flag ) {
 
         set_flag( q->current->array, flag );
-
     }
 
     unguard_q_memory( q );
@@ -3563,7 +3572,6 @@ extern sh_status_e shr_q_unsubscribe(
     if ( q == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     long flag = get_event_flag( event );
@@ -3594,7 +3602,6 @@ extern bool shr_q_is_subscribed(
     if ( q == NULL || event == SQ_EVNT_NONE || event == SQ_EVNT_ALL ) {
 
         return false;
-
     }
 
     guard_q_memory( q );
@@ -3608,7 +3615,7 @@ extern bool shr_q_is_subscribed(
 
 /*
     shr_q_prod -- activates at least one blocked caller if there are blocked
-                  remove calls
+    remove calls
 
     returns sh_status_e:
 
@@ -3638,7 +3645,6 @@ extern sh_status_e shr_q_prod(
 
             unguard_q_memory( q );
             return SH_ERR_STATE;
-
         }
     }
 
@@ -3660,7 +3666,6 @@ extern long shr_q_call_count(
     if ( q == NULL ) {
 
         return -1;
-
     }
 
     guard_q_memory( q );
@@ -3696,7 +3701,6 @@ extern sh_status_e shr_q_target_delay(
     if ( q == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     guard_q_memory( q );
@@ -3735,14 +3739,12 @@ extern bool shr_q_is_valid(
     if ( status != SH_OK ) {
 
         return false;
-
     }
 
     int fd = shm_open( name, O_RDONLY, FILE_MODE );
     if ( fd < 0 ) {
 
         return false;
-
     }
 
     long *array = mmap( 0, size, PROT_READ, MAP_SHARED, fd, 0 );
@@ -3750,15 +3752,13 @@ extern bool shr_q_is_valid(
 
         close( fd );
         return false;
-
     }
 
-    if ( memcmp( &array[ TAG ], SHRQ, sizeof(SHRQ) - 1 ) != 0 ) {
+    if ( memcmp( &array[ OBJ ], SHRQ, sizeof(SHRQ) - 1 ) != 0 ) {
 
         munmap( array, size );
         close( fd );
         return false;
-
     }
 
     if ( array[ VERSION ] != QVERSION ) {
@@ -3766,7 +3766,6 @@ extern bool shr_q_is_valid(
         munmap( array, size );
         close( fd );
         return false;
-
     }
 
     munmap( array, size );

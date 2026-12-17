@@ -9,6 +9,15 @@ extern "C" {
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
+#include <shared.h>
+
+/*
+    A handle may be used by any number of threads at once.  Close or destroy it
+    only after every other thread has finished with it, and give each thread
+    its own buffers.  While a thread is blocked in a wait, the handle keeps the
+    old mappings it made as the shared memory grew (see README.md, "Threads and
+    handles").
+*/
 
 typedef struct shr_q shr_q_s;
 
@@ -33,18 +42,6 @@ typedef enum
 } sq_mode_e;
 
 
-typedef struct sq_vec
-{
-#ifdef __x86_64__
-    uint32_t _zeroes_;      // pad for alignment
-    sh_type_e type;         // type of data in vector
-#else
-    sh_type_e type;         // type of data in vector
-#endif
-    size_t len;             // length of data
-    void *base;             // pointer to vector data
-} sq_vec_s;
-
 typedef struct  sq_item
 {
     sh_status_e status;         // returned status
@@ -55,7 +52,7 @@ typedef struct  sq_item
     void *buffer;               // pointer to data buffer
     size_t buf_size;            // size of buffer
     int vcount;                 // vector count
-    sq_vec_s *vector;           // array of vectors
+    sh_vec_s *vector;           // array of vector fields
 } sq_item_s;
 
 /*==============================================================================
@@ -132,22 +129,25 @@ extern sh_status_e shr_q_add_timedwait(
 
 extern sh_status_e shr_q_addv(
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt            // count of vector array -- must be >= 1
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
+    int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr      // type represented by vector
 );
 
 
 extern sh_status_e shr_q_addv_wait(
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt            // count of vector array -- must be >= 1
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
+    int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr      // type represented by vector
 );
 
 
 extern sh_status_e shr_q_addv_timedwait(
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
     int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr,             // type represented by vector
     struct timespec *timeout    // timeout value -- not NULL
 );
 
@@ -224,6 +224,13 @@ extern sh_status_e shr_q_clean(
 extern sh_status_e shr_q_last_empty(
     shr_q_s *q,                 // pointer to queue struct -- not NULL
     struct timespec *timestamp  // timestamp pointer -- not NULL
+);
+
+
+extern sh_status_e shr_q_head(
+    shr_q_s *q,                 // pointer to queue struct -- not NULL
+    struct timespec *added,     // set to the time the item was added -- not NULL
+    long *id                    // set to the unique id of the item, or NULL
 );
 
 

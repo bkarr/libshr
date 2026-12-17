@@ -42,8 +42,12 @@ typedef volatile long atomictype;
 // define useful integer constants (mostly sizes and offsets)
 enum shr_constants
 {
-    PAGE_SIZE = 4096,       // initial size of memory mapped file
+
+    PAGE_SHIFT = 12,        // number of shifts to equal a page
+    GROWTH_SHIFT = 3,       // expand grows the object by at least 1/8 of its size
+    PAGE_SIZE = 4096,       // initial size of memory mapped file and expansion multiple
     MEM_SLOTS = 48,         // number of memory bucket allocation slots
+
 };
 
 
@@ -52,9 +56,9 @@ enum shr_constants
 enum shr_base_disp
 {
 
-    TAG = 0,                                        // queue identifier tag
+    OBJ = 0,                                        // memory object identifier
     VERSION,                                        // implementation version number
-    SIZE,                                           // size of queue array
+    SIZE,                                           // size of mmapped array in slots
     EXPAND_SIZE,                                    // size for current expansion
     FREE_HEAD,                                      // free node list head
     FREE_HD_CNT,                                    // free node head counter
@@ -63,7 +67,7 @@ enum shr_base_disp
     BUFFER,                                         // max buffer size needed to read
     FLAGS,                                          // configuration flag values
     ID_CNTR,                                        // unique id/generation counter
-    SPARE,                                          // spare slot
+    MAX_SIZE,                                       // maximum size of mapped memory allowed in slots
     FREE_TAIL,                                      // free node list tail
     FREE_TL_CNT,                                    // free node tail counter
     MEM_BKT_START,                                  // start of free memory bucket slots
@@ -265,6 +269,14 @@ static inline char DWCAS(
     other:  independent loads may be satisfied out of order (ARM), so a full
             fence is issued (DMB ISH on ARM64).
 ============================================================================*/
+/*
+ * ALOAD is an ordered load of one word: it returns the word and makes every
+ * later load at least as new as what it returned.
+ * x86_64: an ordinary MOV
+ * ARM64:  LDAR
+ */
+#define ALOAD(mem) __atomic_load_n( (atomictype*) (mem), __ATOMIC_ACQUIRE )
+
 #if defined(__x86_64__) || defined(__i386__)
     #define ORDER_READS() __asm__ __volatile__("" ::: "memory")
 #else
@@ -383,9 +395,34 @@ extern sh_status_e free_data_slots(
 );
 
 
+extern view_s reuse_data_slots(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slot,          // block owned by caller
+    long slots          // number of slots needed
+
+);
+
+
+extern view_s alloc_exact_data(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slots          // number of slots to allocate
+
+);
+
+
 extern view_s alloc_data_slots(
     shr_base_s *base,   // pointer to base struct -- not NULL
     long slots          // number of slots to allocate
+);
+
+extern view_s realloc_pooled_mem(
+    shr_base_s *base,           // pointer to base struct -- not NULL
+    long slot_count,            // size as number of slots
+    long head,                  // list head slot
+    long head_counter,          // list head counter slot
+    long tail                   // list tail slot
 );
 
 extern void release_prev_extents(

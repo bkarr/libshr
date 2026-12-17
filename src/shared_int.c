@@ -1,7 +1,7 @@
 /*
 The MIT License (MIT)
 
-Copyright (c) 2018-2022 Bryan Karr
+Copyright (c) 2018-2024 Bryan Karr
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -36,17 +36,6 @@ THE SOFTWARE.
 #include "shared_int.h"
 
 
-#ifdef __x86_64__
-
-typedef int32_t halfword;
-
-#else
-
-typedef int16_t halfword;
-
-#endif
-
-
 // define useful integer constants (mostly sizes and offsets)
 enum shr_int_constants
 {
@@ -56,62 +45,6 @@ enum shr_int_constants
 };
 
 
-/*
-    reference to critbit trie node
-*/
-struct idx_ref
-{
-
-    long next;
-
-    union {
-
-        struct {
-
-            int8_t  flag;
-            uint8_t bits;
-            uint8_t spares[ sizeof(halfword) - 2 ];
-            halfword byte;
-
-        };
-
-        long diff;
-
-    };
-
-};
-
-
-/*
-    internal node of critbit trie index
-*/
-struct idx_node
-{
-
-    idx_ref_s child[ 2 ];
-
-};
-
-
-/*
-    leaf node of critbit trie index
-*/
-struct idx_leaf
-{
-
-    union
-    {
-
-        uint8_t key[ sizeof(long) ];
-        long count;
-
-    };
-
-    long pad;
-    long allocs;
-    long allocs_count;
-
-};
 /*
     convert_to_status -- converts errno value to sh_status_e value
 
@@ -189,7 +122,6 @@ extern sh_status_e validate_name(
     if ( name == NULL ) {
 
         return SH_ERR_PATH;
-
     }
 
     size_t len = strlen( name );
@@ -197,13 +129,11 @@ extern sh_status_e validate_name(
     if ( len == 0 ) {
 
         return SH_ERR_PATH;
-
     }
 
     if ( len > PATH_MAX ) {
 
         return SH_ERR_PATH;
-
     }
 
     return SH_OK;
@@ -240,7 +170,6 @@ static void build_file_path(
 
         // backup in buffer
         index--;
-
     }
 
     // copy name into buffer
@@ -278,13 +207,11 @@ extern sh_status_e validate_existence(
     if ( size ) {
 
         *size = 0;
-
     }
 
     if ( name == NULL ) {
 
         return SH_ERR_ARG;
-
     }
 
     // build file path
@@ -299,20 +226,17 @@ extern sh_status_e validate_existence(
 
         // error performing stat
         return convert_to_status( errno );
-
     }
 
     if ( size == NULL || !S_ISREG( statbuf.st_mode ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     *size = statbuf.st_size;
     if ( ( *size < PAGE_SIZE ) || ( *size % PAGE_SIZE != 0 ) ) {
 
         return SH_ERR_STATE;
-
     }
 
     return SH_OK;
@@ -346,7 +270,6 @@ static sh_status_e init_base_struct(
     if ( *base == NULL ) {
 
         return SH_ERR_NOMEM;
-
     }
 
     // initialize base structure
@@ -356,7 +279,6 @@ static sh_status_e init_base_struct(
         free( *base );
         *base = NULL;
         return SH_ERR_NOMEM;
-
     }
 
     (*base)->prot = prot;
@@ -393,7 +315,6 @@ static sh_status_e allocate_shared_memory(
         if ( errno == EINVAL ) {
 
             return SH_ERR_PATH;
-
         }
 
         return convert_to_status( errno );
@@ -406,7 +327,6 @@ static sh_status_e allocate_shared_memory(
         shm_unlink( name );
         base->fd = -1;
         return convert_to_status( errno );
-
     }
 
     return SH_OK;
@@ -440,7 +360,6 @@ static sh_status_e create_extent(
     if ( *current == NULL ) {
 
         return SH_ERR_NOMEM;
-
     }
 
     (*current)->size = slots << SZ_SHIFT;
@@ -451,7 +370,6 @@ static sh_status_e create_extent(
 
         free( *current );
         return convert_to_status( errno );
-
     }
 
     return SH_OK;
@@ -488,7 +406,6 @@ extern sh_status_e create_base_object(
          tag == NULL || tag_len <= 0 ) {
 
         return SH_ERR_ARG;
-
     }
 
     sh_status_e status = init_base_struct( base, size, name,
@@ -496,7 +413,6 @@ extern sh_status_e create_base_object(
     if ( status != SH_OK ) {
 
         return status;
-
     }
 
     status = allocate_shared_memory( *base, name, PAGE_SIZE );
@@ -505,7 +421,6 @@ extern sh_status_e create_base_object(
         free( *base );
         *base = NULL;
         return status;
-
     }
 
     status = create_extent( &(*base)->current, PAGE_SIZE >> SZ_SHIFT,
@@ -515,7 +430,6 @@ extern sh_status_e create_base_object(
         free( *base );
         *base = NULL;
         return status;
-
     }
 
     (*base)->prev = (*base)->current;
@@ -525,7 +439,7 @@ extern sh_status_e create_base_object(
     (*base)->current->array[ EXPAND_SIZE ] = (*base)->current->size;
     (*base)->current->array[ DATA_ALLOC ] = BASE;
     (*base)->current->array[ VERSION ] = version;
-    memcpy(&(*base)->current->array[ TAG ], tag, tag_len);
+    memcpy(&(*base)->current->array[ OBJ ], tag, tag_len);
 
     return SH_OK;
 }
@@ -546,6 +460,7 @@ extern void prime_list(
     long tail_counter           // queue tail gen counter
 
 )   {
+
     long *array = base->current->array;
     view_s view = alloc_new_data( base, slot_count );
     array[ head ] = view.slot;
@@ -606,7 +521,6 @@ extern view_s resize_extent(
     if ( extent != view.extent ) {
 
         return view;
-
     }
 
     // did another process change size of shared object?
@@ -615,7 +529,6 @@ extern view_s resize_extent(
 
         // no, return current view
         return view;
-
     }
 
     // allocate next extent
@@ -643,14 +556,13 @@ extern view_s resize_extent(
     void *expected_next = NULL;
     if ( CAS( (long*) &tail->next, (long*) &expected_next, (long) next ) ) {
 
-        CAS( (long*) &base->current, (long*) &tail, (long) next );
+        (void) CAS( (long*) &base->current, (long*) &tail, (long) next );
 
     } else {
 
-        CAS( (long*) &base->current, (long*) &tail, (long) tail->next );
+        (void) CAS( (long*) &base->current, (long*) &tail, (long) tail->next );
         munmap( next->array, next->size );
         free( next );
-
     }
 
     view.extent = base->current;
@@ -672,9 +584,56 @@ static long calculate_realloc_size(
 )   {
 
     // divide by page size
-    long current_pages = extent->size >> 12;
-    long needed_pages = ( (slots << SZ_SHIFT) >> 12 ) + 1;
+    long current_pages = extent->size >> PAGE_SHIFT;
+    long needed_pages = ( (slots << SZ_SHIFT) >> PAGE_SHIFT ) + 1;
     return ( current_pages + needed_pages ) * PAGE_SIZE;
+}
+
+
+/*
+    calculate_growth_size -- calculate page size to grow to, so that the
+    number of expansions grows with the logarithm of the size of the object
+    rather than with the size itself
+
+    returns the larger of the minimum size and the current size plus a
+    fraction of itself, page aligned
+*/
+static long calculate_growth_size(
+
+    extent_s *extent,   // pointer to current extent -- not NULL
+    long minimum        // size needed to satisfy the request
+
+)   {
+
+    long current_pages = extent->size >> PAGE_SHIFT;
+    long size = ( current_pages + ( current_pages >> GROWTH_SHIFT ) ) * PAGE_SIZE;
+    return ( size > minimum ) ? size : minimum;
+}
+
+
+/*
+    grow_file -- grow the backing file to at least size bytes
+
+    Uses posix_fallocate, which is GROW-ONLY: it never shrinks a file that is
+    already large enough. Plain ftruncate is absolute, so a thread working
+    from a stale smaller size could shrink the file below a SIZE another
+    thread already published, leaving an extent mapped past end-of-file ->
+    SIGBUS on access.
+
+    returns true if the file is now at least size bytes
+*/
+static bool grow_file(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long size           // size in bytes
+
+)   {
+
+    int frc;
+    while ( ( frc = posix_fallocate( base->fd, 0, size ) ) == EINTR ) {
+        ; /* interrupted -- retry */
+    }
+    return frc == 0;
 }
 
 
@@ -704,48 +663,58 @@ extern view_s expand(
 
         view.extent = base->current;
         return view;
-
     }
 
     atomictype *array = (atomictype*) extent->array;
     if ( extent->slots != array[ SIZE ] ) {
 
         return resize_extent( (shr_base_s*) base, extent );
-
     }
 
-    long size = calculate_realloc_size( extent, slots );
+    // the size that satisfies this request, and the size to grow to, which
+    // is larger once the object is big enough (modelled in spec/extent.qnt)
+    long minimum = calculate_realloc_size( extent, slots );
+    long size = calculate_growth_size( extent, minimum );
     long prev = array[ SIZE ] << SZ_SHIFT;
+
+    // enforce size limit if specified: growth stops at the limit, and fails
+    // only when the request itself does not fit
+    if ( array[ MAX_SIZE ] != 0 && size > array[ MAX_SIZE ] ) {
+
+        if ( minimum > array[ MAX_SIZE ] ) {
+
+            view.status = SH_ERR_NOMEM;
+            return view;
+        }
+        size = array[ MAX_SIZE ];
+    }
+
+    // Grow the backing file BEFORE the size is put in EXPAND_SIZE, so that
+    // EXPAND_SIZE never names a size the file does not have. If the larger
+    // size cannot be had, settle for what the request needs.
+    if ( !grow_file( base, size ) ) {
+
+        if ( size == minimum || !grow_file( base, minimum ) ) {
+
+            view.status = SH_ERR_NOMEM;
+            return view;
+        }
+        size = minimum;
+    }
 
     // attempt to update expansion size
     if ( size > prev ) {
 
-        CAS( &array[ EXPAND_SIZE ], &prev, size );
-
+        (void) CAS( &array[ EXPAND_SIZE ], &prev, size );
     }
 
-    // Grow the backing file. Use posix_fallocate, which is GROW-ONLY: it never
-    // shrinks a file that is already large enough. Plain ftruncate is absolute,
-    // so a thread that evaluated a stale-smaller EXPAND_SIZE could shrink the
-    // file below a SIZE another thread already published, leaving an extent
-    // mapped past end-of-file -> SIGBUS on access. The queue never shrinks, so
-    // grow-only is correct. Capture the target so SIZE is published only up to
-    // what THIS call actually grew the file to.
+    // Whichever thread set EXPAND_SIZE grew the file to that size first, and
+    // the file never shrinks, so it is at least target bytes long.
     long target = array[ EXPAND_SIZE ];
-    int frc;
-    while ( ( frc = posix_fallocate( base->fd, 0, target ) ) == EINTR ) {
-        ; /* interrupted -- retry */
-    }
-    if ( frc != 0 ) {
 
-        view.status = SH_ERR_NOMEM;
-        return view;
-
-    }
-
-    // Publish SIZE only up to what we grew the file to. The file is now >=
-    // target and never shrinks, so SIZE stays <= the real file size for every
-    // concurrent expander -- no extent is ever mapped beyond end-of-file.
+    // Publish SIZE only up to target. The file is >= target and never
+    // shrinks, so SIZE stays <= the real file size for every concurrent
+    // expander -- no extent is ever mapped beyond end-of-file.
     long tslots = target >> SZ_SHIFT;
     long sprev = array[ SIZE ];
     while ( sprev < tslots ) {
@@ -762,7 +731,6 @@ extern view_s expand(
     if ( extent->slots != array[ SIZE ] ) {
 
         view = resize_extent( (shr_base_s*) base, extent );
-
     }
 
     return view;
@@ -858,7 +826,6 @@ static inline view_s insure_fit(
         if ( view.status != SH_OK ) {
 
             return view;
-
         }
     }
 
@@ -897,7 +864,6 @@ extern bool set_flag(
         if ( CAS( &array[ FLAGS ], &prev, prev | indicator ) ) {
 
             return true;
-
         }
 
         SPIN_PAUSE();
@@ -938,7 +904,6 @@ extern bool clear_flag(
         if ( CAS( &array[ FLAGS ], &prev, prev & mask ) ) {
 
             return true;
-
         }
 
         SPIN_PAUSE();
@@ -970,7 +935,6 @@ extern void update_buffer_size(
         if ( CAS( &array[ BUFFER ], &buff_sz, total ) ) {
 
             break;
-
         }
 
         SPIN_PAUSE();
@@ -996,11 +960,7 @@ extern void add_end(
 
 )   {
 
-    // assert(base != NULL);
-    // assert(slot >= BASE);
-    // assert(tail > 0);
-
-    atomictype *array = (atomictype*) base->current->array;
+    atomictype * volatile array = (atomictype*) base->current->array;
     long gen = AFA( &array[ ID_CNTR ], 1 );
     array[ slot ] = slot;
     array[ slot + 1 ] = gen;
@@ -1017,16 +977,14 @@ extern void add_end(
 
             if ( DWCAS( (DWORD*) &array[ next ], &tail_before, next_after ) ) {
 
-                DWCAS( (DWORD*) &array[ tail ], &tail_before, next_after );
+                (void) DWCAS( (DWORD*) &array[ tail ], &tail_before, next_after );
                 return;
-
             }
 
         } else {
 
-            DWORD tail_after = *( (DWORD*) &array[ next ] );
-            DWCAS( (DWORD*) &array[ tail ], &tail_before, tail_after );
-
+            DWORD tail_after = *( (DWORD* volatile) &array[ next ] );
+            (void) DWCAS( (DWORD*) &array[ tail ], &tail_before, tail_after );
         }
 
         SPIN_PAUSE();
@@ -1095,9 +1053,7 @@ extern long remove_front(
 
             memset( (void*) &array[ ref ], 0, 2 << SZ_SHIFT );
             return ref;
-
         }
-
     }
 
     return 0;
@@ -1125,7 +1081,6 @@ extern view_s alloc_new_data(
     if ( view.status != SH_OK ) {
 
         return view;
-
     }
 
     array = view.extent->array;
@@ -1137,7 +1092,6 @@ extern view_s alloc_new_data(
             view.slot = node_alloc;
             array[ node_alloc ] = slots;
             return view;
-
         }
 
         SPIN_PAUSE();
@@ -1147,7 +1101,6 @@ extern view_s alloc_new_data(
         alloc_end = node_alloc + slots;
         view = insure_fit( base, node_alloc, slots );
         array = view.extent->array;
-
     }
 
     return (view_s) { .status = SH_ERR_NOMEM };
@@ -1157,7 +1110,7 @@ extern view_s alloc_new_data(
 /*
     realloc_pooled_mem -- attempt to allocate previously freed slots
 */
-static view_s realloc_pooled_mem(
+extern view_s realloc_pooled_mem(
 
     shr_base_s *base,           // pointer to base struct -- not NULL
     long slot_count,            // size as number of slots
@@ -1186,16 +1139,13 @@ static view_s realloc_pooled_mem(
             if ( view.slot != 0 ) {
 
                 memset( &array[ node_alloc ], 0, slot_count << SZ_SHIFT );
-
             }
 
             break;
-
         }
 
         gen = array[ head_counter ];
         node_alloc = array[ head ];
-
     }
 
     return view;
@@ -1216,7 +1166,6 @@ extern view_s alloc_idx_slots(
     if ( view.slot != 0 ) {
 
         return view;
-
     }
 
     // attempt to allocate new node from current extent
@@ -1276,7 +1225,6 @@ static long find_first_fit(
     if (count < 4) {
 
         return 0;
-
     }
 
     long index = __builtin_ctzl( count ) - 2;
@@ -1289,7 +1237,6 @@ static long find_first_fit(
 
             return bucket;
         }
-
     }
 
     return 0;
@@ -1317,7 +1264,6 @@ static long lookup_freed_data(
     if ( bucket == 0 ) {
 
         return 0;
-
     }
 
     long *array = base->current->array;
@@ -1330,8 +1276,19 @@ static long lookup_freed_data(
         if ( before.low == 0 ) {
 
             return 0;
-
         }
+
+        /*
+         * The next block must be read at least as new as both words of the
+         * head. Its address depends on before.low, which orders it after the
+         * top, but nothing orders it after the counter. On ARM the top can
+         * come from an older head than the counter: if the block was popped
+         * and pushed back meanwhile, the next it had then is read, and the
+         * DWCAS, finding the top and counter it expects, puts that stale next
+         * at the head, a block in use (spec/shared_skiplist_wm_pool.qnt:
+         * wsl_pool_p_pool fails, wsl_pool_or passes).
+         */
+        ORDER_READS();
 
         view_s view = insure_in_range( base, before.low );
         array = view.extent->array;
@@ -1379,9 +1336,7 @@ static view_s realloc_data_slots(
         if ( view.slot != 0 ) {
 
             memset( &array[ alloc_end + 1 ], 0, ( slots - 1 ) << SZ_SHIFT );
-
         }
-
     }
 
     return view;
@@ -1395,6 +1350,159 @@ static view_s realloc_data_slots(
     returns view_s where view_s.slot will contain slot index to start of
     memory if successful, otherwise, slot will be 0
 */
+/*
+    pop_freed_class -- takes one block from the free list of a size class
+
+    returns slot of block, or 0 if the list is empty
+*/
+static long pop_freed_class(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long index          // size class, blocks of ( 4 << index ) slots
+
+)   {
+
+    long bucket = MEM_BKT_START + ( 2 * index );
+    long *array = base->current->array;
+    DWORD before;
+    DWORD after;
+
+    while ( true ) {
+
+        before.low = array[ bucket ];
+        before.high = array[ bucket + 1 ];
+        if ( before.low == 0 ) {
+
+            return 0;
+        }
+
+        ORDER_READS();      // see lookup_freed_data
+
+        view_s view = insure_in_range( base, before.low );
+        array = view.extent->array;
+        after.low = array[ before.low ];
+        after.high = before.high + 1;
+        if ( DWCAS( (DWORD*) &array[ bucket ], &before, after ) ) {
+
+            break;
+        }
+
+        SPIN_PAUSE();
+    }
+
+    return before.low;
+}
+
+
+// rounds a request up to the size of the class that holds it
+static long class_size(
+
+    long slots
+
+)   {
+
+    if ( slots < 4 ) {
+
+        return 4;
+    }
+
+    if ( __builtin_popcountl( slots ) > 1 ) {
+
+        return 1L << ( LONG_BIT - __builtin_clzl( slots ) );
+    }
+
+    return slots;
+}
+
+
+/*
+    reuse_data_slots -- makes a block the caller owns fit a new request
+
+    The block must be allocated, with its size still in its first slot, and
+    at least as large as the request.  If it is larger it is split, and the
+    parts not needed are returned to the free lists of their own sizes.
+    Blocks are never merged again.
+
+    returns view with slot of zeroed block; on error the block has been freed
+*/
+extern view_s reuse_data_slots(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slot,          // block owned by caller
+    long slots          // number of slots needed
+
+)   {
+
+    slots = class_size( slots );
+
+    view_s view = insure_in_range( base, slot );
+    if ( view.status != SH_OK ) {
+
+        return (view_s) { .status = SH_ERR_NOMEM };
+    }
+
+    long size = view.extent->array[ slot ];
+    view = insure_in_range( base, slot + size - 1 );
+    if ( view.status != SH_OK || size < slots ) {
+
+        ( void ) free_data_slots( base, slot );
+        return (view_s) { .status = SH_ERR_NOMEM };
+    }
+
+    // return the upper half until what is left is the size wanted
+    while ( size > slots ) {
+
+        size >>= 1;
+        view.extent->array[ slot + size ] = size;
+        ( void ) free_data_slots( base, slot + size );
+    }
+
+    view = insure_in_range( base, slot + size - 1 );
+    long *array = view.extent->array;
+    array[ slot ] = size;
+    memset( &array[ slot + 1 ], 0, ( size - 1 ) << SZ_SHIFT );
+    view.slot = slot;
+    return view;
+}
+
+
+/*
+    alloc_exact_data -- allocates a block of exactly the size class needed
+
+    Unlike alloc_data_slots, a freed block of any larger size may be used:
+    it is split, and the parts not needed are returned to the free lists of
+    their own sizes.  Blocks are never merged again.
+
+    returns view with slot of zeroed block, or slot 0 if none is available
+*/
+extern view_s alloc_exact_data(
+
+    shr_base_s *base,   // pointer to base struct -- not NULL
+    long slots          // number of slots to allocate
+
+)   {
+
+    slots = class_size( slots );
+
+    for ( long index = __builtin_ctzl( slots ) - 2; index < MEM_SLOTS; index++ ) {
+
+        long slot = pop_freed_class( base, index );
+        if ( slot == 0 ) {
+
+            continue;
+        }
+
+        // the free list link overwrote the block's size
+        view_s view = insure_in_range( base, slot );
+        view.extent->array[ slot ] = 4L << index;
+
+        return reuse_data_slots( base, slot, slots );
+    }
+
+    return alloc_new_data( base, slots );
+}
+
+
 extern view_s alloc_data_slots(
 
     shr_base_s *base,   // pointer to base struct -- not NULL
@@ -1407,15 +1515,12 @@ extern view_s alloc_data_slots(
 
         // round up to next power of 2
         slots = 1 << (LONG_BIT - __builtin_clzl( slots ) );
-
     }
 
     view_s view = realloc_data_slots( base, slots );
-
     if ( view.slot != 0 ) {
 
         return view;
-
     }
 
     view = alloc_new_data( base, slots );
@@ -1446,6 +1551,15 @@ extern void release_prev_extents(
 
     while ( head != base->current ) {
 
+        /*
+         * Order the reads of accessors and head->next after the read of
+         * base->current. Without it, on ARM, head->next can still read NULL
+         * after base->current has moved on, and the CAS below sets
+         * base->prev to NULL; and accessors can be read before a guarding
+         * thread's increment (spec/extent_wm.qnt, ewm_2thread_small_*).
+         */
+        ORDER_READS();
+
         if ( base->accessors > 1 ) {
 
             break;
@@ -1462,7 +1576,6 @@ extern void release_prev_extents(
         munmap( head->array, head->size );
         free( head );
         head = next;
-
     }
 
     long busy = 1;
@@ -1481,7 +1594,6 @@ extern sh_status_e perform_name_validations(
     if ( status ) {
 
         return status;
-
     }
 
     return validate_existence( name, size );
@@ -1499,17 +1611,14 @@ extern sh_status_e release_mapped_memory(
         if ( (*base)->current->array ) {
 
             munmap( (*base)->current->array, (*base)->current->size );
-
         }
 
         free( (*base)->current );
-
     }
 
     if ( (*base)->fd > 0 ) {
 
         close( (*base)->fd );
-
     }
 
     if ( (*base)->name ) {
@@ -1519,7 +1628,6 @@ extern sh_status_e release_mapped_memory(
         if ( rc < 0 ) {
 
             return SH_ERR_SYS;
-
         }
 
         free( (*base)->name );
@@ -1536,6 +1644,7 @@ extern sh_status_e map_shared_memory(
     size_t size                 // size of shared memory
 
 ) {
+
     (*base)->name = strdup( name );
     (*base)->prot = PROT_READ | PROT_WRITE;
     (*base)->flags = MAP_SHARED;
@@ -1547,7 +1656,6 @@ extern sh_status_e map_shared_memory(
         free( *base );
         *base = NULL;
         return convert_to_status( errno );
-
     }
 
     while ( true ) {
@@ -1561,19 +1669,16 @@ extern sh_status_e map_shared_memory(
             free( *base );
             *base = NULL;
             return convert_to_status( errno );
-
         }
 
         if ( size == (*base)->current->array[ SIZE ] << SZ_SHIFT ) {
 
             break;
-
         }
 
         size_t alt_size = (*base)->current->array[ SIZE ] << SZ_SHIFT;
         munmap( (*base)->current->array, size );
         size = alt_size;
-
     }
 
     (*base)->current->size = size;
@@ -1587,6 +1692,7 @@ extern void close_base(
     shr_base_s *base    // pointer to base struct -- not NULL
 
 )   {
+
     release_prev_extents( base );
 
     if ( base->current ) {
@@ -1594,7 +1700,6 @@ extern void close_base(
         if ( base->current->array ) {
 
             munmap(base->current->array, base->current->size);
-
         }
 
         free( base->current );
@@ -1603,12 +1708,10 @@ extern void close_base(
     if ( base->fd > 0 ) {
 
         close( base->fd );
-
     }
 
     if ( base->name ){
 
         free(base->name);
-
     }
 }
