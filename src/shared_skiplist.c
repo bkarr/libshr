@@ -117,6 +117,7 @@ struct shr_sl
     BASEFIELDS;
     long head;              // copy of SL_HEAD, which never changes
     sl_full_e mode;         // copy of SL_MODE, which never changes
+    bool read_only;         // opened with SL_READ_ONLY: calls that change it fail
 
 };
 
@@ -1997,6 +1998,9 @@ extern sl_full_e shr_sl_when_full(
     Removes the shared memory of the skiplist and releases the handle.  The
     pointer will be NULL on return.  If threads share the handle, call it
     only after every other thread has finished with it.
+
+    returns SH_OK, SH_ERR_ARG if the pointer is NULL, SH_ERR_ACCESS if the
+    handle was opened with SL_READ_ONLY, or SH_ERR_SYS
 */
 extern sh_status_e shr_sl_destroy(
 
@@ -2007,6 +2011,11 @@ extern sh_status_e shr_sl_destroy(
     if ( sl == NULL || *sl == NULL ) {
 
         return SH_ERR_ARG;
+    }
+
+    if ( (*sl)->read_only ) {
+
+        return SH_ERR_ACCESS;
     }
 
     release_prev_extents( (shr_base_s*) *sl );
@@ -2021,14 +2030,22 @@ extern sh_status_e shr_sl_destroy(
 
 
 /*
-    shr_sl_open -- open shared memory skiplist using name
+    shr_sl_open_mode -- open shared memory skiplist using name
 
     The skiplist must already exist.
+
+    With SL_READ_ONLY, the calls that change the skiplist (add, put, remove,
+    pop and destroy) fail with SH_ERR_ACCESS on this handle; get, next and
+    count work as usual.  The mode belongs to the handle and is advisory:
+    the memory is still mapped for writing, and any process allowed to open
+    the skiplist can open it for writing instead.  It guards against
+    mistakes, not against a hostile process.
 
     returns sh_status_e:
 
     SH_OK           on success
-    SH_ERR_ARG      if pointer to skiplist struct or name is NULL
+    SH_ERR_ARG      if pointer to skiplist struct or name is NULL, or mode
+                    is not valid
     SH_ERR_NOMEM    failed memory allocation
     SH_ERR_ACCESS   on permissions error for name
     SH_ERR_EXIST    if skiplist does not already exist
@@ -2036,14 +2053,16 @@ extern sh_status_e shr_sl_destroy(
     SH_ERR_STATE    if not a skiplist, or of another layout version
     SH_ERR_SYS      if system call returns an error
 */
-extern sh_status_e shr_sl_open(
+extern sh_status_e shr_sl_open_mode(
 
     shr_sl_s **sl,              // address of skiplist struct pointer -- not NULL
-    char const * const name     // name of skiplist as a null terminated string -- not NULL
+    char const * const name,    // name of skiplist as a null terminated string -- not NULL
+    sl_open_e mode              // SL_READ_WRITE or SL_READ_ONLY
 
 )   {
 
-    if ( sl == NULL || name == NULL ) {
+    if ( sl == NULL || name == NULL ||
+         ( mode != SL_READ_WRITE && mode != SL_READ_ONLY ) ) {
 
         return SH_ERR_ARG;
     }
@@ -2075,8 +2094,38 @@ extern sh_status_e shr_sl_open(
 
     (*sl)->head = (*sl)->current->array[ SL_HEAD ];
     (*sl)->mode = (sl_full_e) (*sl)->current->array[ SL_MODE ];
+    (*sl)->read_only = ( mode == SL_READ_ONLY );
 
     return SH_OK;
+}
+
+
+/*
+    shr_sl_open -- open shared memory skiplist for modification using name
+
+    The same as shr_sl_open_mode with SL_READ_WRITE.
+*/
+extern sh_status_e shr_sl_open(
+
+    shr_sl_s **sl,              // address of skiplist struct pointer -- not NULL
+    char const * const name     // name of skiplist as a null terminated string -- not NULL
+
+)   {
+
+    return shr_sl_open_mode( sl, name, SL_READ_WRITE );
+}
+
+
+/*
+    shr_sl_is_read_only -- returns true if the handle was opened with SL_READ_ONLY
+*/
+extern bool shr_sl_is_read_only(
+
+    shr_sl_s *sl                // pointer to skiplist struct -- not NULL
+
+)   {
+
+    return sl != NULL && sl->read_only;
 }
 
 
@@ -2124,6 +2173,7 @@ extern sh_status_e shr_sl_close(
     SH_ERR_NOMEM        not enough memory, and none could be evicted
     SH_ERR_LIMIT        the skiplist is full and the key would be evicted
                         before any present
+    SH_ERR_ACCESS       the handle was opened with SL_READ_ONLY
 */
 extern sh_status_e shr_sl_add(
 
@@ -2138,6 +2188,11 @@ extern sh_status_e shr_sl_add(
     if ( sl == NULL || key == NULL || klength == 0 || value == NULL || vlength == 0 ) {
 
         return SH_ERR_ARG;
+    }
+
+    if ( sl->read_only ) {
+
+        return SH_ERR_ACCESS;
     }
 
     guard_sl_memory( sl );
@@ -2164,6 +2219,7 @@ extern sh_status_e shr_sl_add(
                         buffer for the value replaced; nothing was stored
     SH_ERR_LIMIT        the skiplist is full and the key would be evicted
                         before any present
+    SH_ERR_ACCESS       the handle was opened with SL_READ_ONLY
 */
 extern sl_item_s shr_sl_put(
 
@@ -2181,6 +2237,11 @@ extern sl_item_s shr_sl_put(
          !valid_buffer( buffer, buff_size ) ) {
 
         return (sl_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( sl->read_only ) {
+
+        return (sl_item_s) { .status = SH_ERR_ACCESS };
     }
 
     sl_item_s old = { .status = SH_OK };
@@ -2245,6 +2306,7 @@ extern sl_item_s shr_sl_get(
     SH_ERR_NO_MATCH     the key is not present
     SH_ERR_NOMEM        the key was removed, but the buffer for its value
                         could not be allocated
+    SH_ERR_ACCESS       the handle was opened with SL_READ_ONLY
 */
 extern sl_item_s shr_sl_remove(
 
@@ -2259,6 +2321,11 @@ extern sl_item_s shr_sl_remove(
     if ( sl == NULL || key == NULL || klength == 0 || !valid_buffer( buffer, buff_size ) ) {
 
         return (sl_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( sl->read_only ) {
+
+        return (sl_item_s) { .status = SH_ERR_ACCESS };
     }
 
     guard_sl_memory( sl );
@@ -2344,6 +2411,7 @@ extern sl_item_s shr_sl_next(
     SH_ERR_ARG          invalid argument
     SH_ERR_NOMEM        a key was removed, but the buffer for it could not
                         be allocated
+    SH_ERR_ACCESS       the handle was opened with SL_READ_ONLY
 */
 extern sl_item_s shr_sl_pop(
 
@@ -2357,6 +2425,11 @@ extern sl_item_s shr_sl_pop(
     if ( sl == NULL || ( end != SL_LOW && end != SL_HIGH ) || !valid_buffer( buffer, buff_size ) ) {
 
         return (sl_item_s) { .status = SH_ERR_ARG };
+    }
+
+    if ( sl->read_only ) {
+
+        return (sl_item_s) { .status = SH_ERR_ACCESS };
     }
 
     sl_item_s item = { .status = SH_OK };

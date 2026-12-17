@@ -46,6 +46,12 @@ typedef enum
     SM_FAIL_WHEN_FULL           // at its size limit adds and puts fail with SH_ERR_NOMEM
 } sm_full_e;
 
+typedef enum
+{
+    SM_READ_WRITE = 0,          // every call may be made
+    SM_READ_ONLY                // calls that change the map fail with SH_ERR_ACCESS
+} sm_open_e;
+
 /*==============================================================================
 
     public function interface
@@ -81,6 +87,18 @@ extern sm_full_e shr_map_when_full(
 extern sh_status_e shr_map_open(
     shr_map_s **map,            // address of map struct pointer -- not NULL
     char const * const name		// name of map as a null terminated string -- not NULL
+);
+
+
+extern sh_status_e shr_map_open_mode(
+    shr_map_s **map,            // address of map struct pointer -- not NULL
+    char const * const name,    // name of map as a null terminated string -- not NULL
+    sm_open_e mode              // SM_READ_WRITE or SM_READ_ONLY
+);
+
+
+extern bool shr_map_is_read_only(
+    shr_map_s *map              // pointer to map struct -- not NULL
 );
 
 

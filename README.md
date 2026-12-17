@@ -56,6 +56,10 @@ the new value is written before the old one is freed; and because freed blocks
 are never merged, one that has filled with small values may refuse a large one
 - Every value returned is a copy in the caller's buffer, so a reader never
 holds a reference into shared memory
+- Open a map read-only (`shr_map_open_mode` with `SM_READ_ONLY`): calls on that
+handle that would change the map fail with `SH_ERR_ACCESS`, while reads, scans
+and change notification work as usual.  This is a guard against mistakes, not a
+security boundary (see the known limits)
 - Test name to verify that it is a valid map
 
 
@@ -78,6 +82,9 @@ shared between processes
 keeps the best keys; or refuses adds and puts with `SH_ERR_NOMEM`
 (`SL_FAIL_WHEN_FULL`)
 - Every value returned is a copy in the caller's buffer
+- Open a skiplist read-only (`shr_sl_open_mode` with `SL_READ_ONLY`): add, put,
+remove, pop and destroy then fail with `SH_ERR_ACCESS` on that handle.  As for
+maps, a guard against mistakes, not a security boundary
 - Test name to verify that it is a valid skiplist
 
 The protocol was modelled in Quint before it was written and checked
@@ -145,6 +152,10 @@ store much larger ones, because freed memory blocks are split but never merged
 - If a process is killed in the middle of a call, memory of retired indexes is
 no longer released, and one slot of the index may be left unusable; the map
 keeps working
+- Read-only open is enforced by the library, not the system: the memory is
+still mapped for writing, because every read updates a shared count of calls
+in progress, and a process that can open the map at all can open it for
+writing
 
 #### Known limits of shared_skiplist
 - No zero copy access to values, and no vector values or update and delete by

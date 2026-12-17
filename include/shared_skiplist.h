@@ -54,6 +54,13 @@ typedef enum
 } sl_end_e;
 
 
+typedef enum
+{
+    SL_READ_WRITE = 0,          // every call may be made
+    SL_READ_ONLY                // calls that change the skiplist fail with SH_ERR_ACCESS
+} sl_open_e;
+
+
 /*==============================================================================
 
     public function interface
@@ -82,6 +89,18 @@ extern sh_status_e shr_sl_destroy(
 extern sh_status_e shr_sl_open(
     shr_sl_s **sl,              // address of skiplist struct pointer -- not NULL
     char const * const name     // name of skiplist as a null terminated string -- not NULL
+);
+
+
+extern sh_status_e shr_sl_open_mode(
+    shr_sl_s **sl,              // address of skiplist struct pointer -- not NULL
+    char const * const name,    // name of skiplist as a null terminated string -- not NULL
+    sl_open_e mode              // SL_READ_WRITE or SL_READ_ONLY
+);
+
+
+extern bool shr_sl_is_read_only(
+    shr_sl_s *sl                // pointer to skiplist struct -- not NULL
 );
 
 

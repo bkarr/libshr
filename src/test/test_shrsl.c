@@ -484,6 +484,58 @@ static void test_eviction( sl_full_e mode ) {
 }
 
 
+static void test_read_only( void ) {
+
+    shr_sl_s *sl = NULL;
+    shr_sl_s *ro = NULL;
+    void *buffer = NULL;
+    size_t size = 0;
+    sl_item_s item;
+    uint8_t key[] = "key";
+    char value[] = "value";
+
+    shm_unlink( NAME );
+    assert( shr_sl_create( &sl, NAME, 0, SL_FAIL_WHEN_FULL ) == SH_OK );
+    assert( !shr_sl_is_read_only( sl ) );
+    assert( !shr_sl_is_read_only( NULL ) );
+    assert( shr_sl_add( sl, key, 3, value, 5 ) == SH_OK );
+
+    assert( shr_sl_open_mode( NULL, NAME, SL_READ_ONLY ) == SH_ERR_ARG );
+    assert( shr_sl_open_mode( &ro, NULL, SL_READ_ONLY ) == SH_ERR_ARG );
+    assert( shr_sl_open_mode( &ro, NAME, (sl_open_e) 5 ) == SH_ERR_ARG );
+    assert( shr_sl_open_mode( &ro, "nosl", SL_READ_ONLY ) == SH_ERR_EXIST );
+    assert( shr_sl_open_mode( &ro, NAME, SL_READ_ONLY ) == SH_OK );
+    assert( shr_sl_is_read_only( ro ) );
+
+    // every call that changes the skiplist is refused
+    assert( shr_sl_add( ro, (uint8_t*) "new", 3, value, 5 ) == SH_ERR_ACCESS );
+    assert( shr_sl_put( ro, key, 3, value, 5, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_sl_remove( ro, key, 3, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_sl_pop( ro, SL_LOW, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_sl_pop( ro, SL_HIGH, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_sl_destroy( &ro ) == SH_ERR_ACCESS );
+    assert( ro != NULL );
+    assert( shr_sl_count( ro ) == 1 );
+
+    // and every read works, and sees what a writable handle does
+    item = shr_sl_get( ro, key, 3, &buffer, &size );
+    assert( item.status == SH_OK && item.vlength == 5 && memcmp( item.value, value, 5 ) == 0 );
+    item = shr_sl_next( ro, NULL, 0, 0, &buffer, &size );
+    assert( item.status == SH_OK && item.klength == 3 && memcmp( item.key, key, 3 ) == 0 );
+    assert( shr_sl_put( sl, key, 3, "other", 5, &buffer, &size ).status == SH_OK );
+    item = shr_sl_get( ro, key, 3, &buffer, &size );
+    assert( item.status == SH_OK && memcmp( item.value, "other", 5 ) == 0 );
+
+    assert( shr_sl_close( &ro ) == SH_OK );
+    assert( shr_sl_open_mode( &ro, NAME, SL_READ_WRITE ) == SH_OK );
+    assert( !shr_sl_is_read_only( ro ) );
+    assert( shr_sl_close( &ro ) == SH_OK );
+
+    free( buffer );
+    assert( shr_sl_destroy( &sl ) == SH_OK );
+}
+
+
 int main( void ) {
 
     test_create_error_paths();
@@ -494,6 +546,7 @@ int main( void ) {
     test_fail_when_full();
     test_eviction( SL_EVICT_LOW );
     test_eviction( SL_EVICT_HIGH );
+    test_read_only();
 
     return 0;
 }

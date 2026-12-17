@@ -122,6 +122,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 - Hash map with arbitrary-sized keys and values, vector values with per-field types, and an optional size limit with eviction, or with refusal (`shr_map_create_mode` with `SM_FAIL_WHEN_FULL`)
 - Operations: `add` (fail if present), `put` (insert or replace), `update` / `delete` (conditional on a state token), `remove`, `get`, `scan` (one entry per call with a cursor, optionally by key prefix, by token, or keys only; returns the key in `item.key` / `item.klength`), `get_select` (part of one field), `get_attr` (field types and lengths), each with a vector form where it applies
 - Every value returned is a copy in the caller's buffer; there is no zero-copy access (see below for why)
+- Read-only handles: `shr_map_open_mode` with `SM_READ_ONLY` sets `read_only` in the handle, and add, addv, put, putv, update, updatev, remove, delete and destroy return `SH_ERR_ACCESS` on it, before any guard. Reads, scans, `changes`, `mark`, `wait` and `wake` (which changes no entry) are allowed. Advisory only: the memory stays mapped `PROT_WRITE`, since a get raises and lowers the calls-in-progress count, and a true `PROT_READ` handle would need another way to keep retired indexes from being freed under it
 - Change notification: `shr_map_changes` (a count of changes), `shr_map_wait` (sleep until it differs, with an optional relative timeout), `shr_map_wake` (count a change without making one, to release waiters) and `shr_map_mark` (a token below every entry not yet published, the `after_token` for the next scan); the feed loop is documented above `shr_map_mark`. Always on: the harness showed no measurable cost
 - All of the above are lock-free except `shr_map_wait`, which sleeps by design. A get writes to shared memory only to raise and lower the count of calls in progress (and, when that count shows it is alone, to free retired indexes and raise the token mark)
 
@@ -135,6 +136,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 - Ordered map: keys are byte strings, ordered by `memcmp`, a shorter key before a longer one it starts; values are copied to the caller's buffer
 - Operations: `add` (`SH_ERR_CONFLICT` if present), `put` (returns the value replaced, `value` NULL if inserted), `get`, `remove` (returns the value), `next` (the first key after or at a key, optionally keys only), `pop` (smallest or largest), `count`
 - Size limit with `SL_EVICT_LOW` / `SL_EVICT_HIGH` (evict that end; a key worse than the end is refused with `SH_ERR_LIMIT`) or `SL_FAIL_WHEN_FULL` (`SH_ERR_NOMEM`)
+- Read-only handles as for the map: `shr_sl_open_mode` with `SL_READ_ONLY`; add, put, remove, pop and destroy return `SH_ERR_ACCESS`. Advisory only
 - All lock-free; no notification, vectors or tokens-conditional updates yet
 
 **shared utilities** (`src/shared.c`, `include/shared.h`)

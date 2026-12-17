@@ -2863,6 +2863,77 @@ static void test_notify( void ) {
 }
 
 
+static void test_read_only( void ) {
+
+    shr_map_s *map = NULL;
+    shr_map_s *ro = NULL;
+    void *buffer = NULL;
+    size_t size = 0;
+    sm_item_s item;
+    uint8_t key[] = "key";
+    char value[] = "value";
+    sh_vec_s vec[ 1 ] = { { .type = SH_ASCII_T, .len = 5, .base = value } };
+
+    shm_unlink( "testmap" );
+    assert( shr_map_create( &map, "testmap", 0 ) == SH_OK );
+    assert( !shr_map_is_read_only( map ) );
+    assert( !shr_map_is_read_only( NULL ) );
+    item = shr_map_add( map, key, 3, value, 5, &buffer, &size );
+    assert( item.status == SH_OK );
+    long token = item.token;
+
+    assert( shr_map_open_mode( NULL, "testmap", SM_READ_ONLY ) == SH_ERR_ARG );
+    assert( shr_map_open_mode( &ro, NULL, SM_READ_ONLY ) == SH_ERR_ARG );
+    assert( shr_map_open_mode( &ro, "testmap", (sm_open_e) 5 ) == SH_ERR_ARG );
+    assert( shr_map_open_mode( &ro, "nomap", SM_READ_ONLY ) == SH_ERR_EXIST );
+    assert( shr_map_open_mode( &ro, "testmap", SM_READ_ONLY ) == SH_OK );
+    assert( shr_map_is_read_only( ro ) );
+
+    // every call that changes the map is refused
+    assert( shr_map_add( ro, (uint8_t*) "new", 3, value, 5, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_map_addv( ro, (uint8_t*) "new", 3, vec, 1, SH_TUPLE_T, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_map_put( ro, key, 3, value, 5, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_map_putv( ro, key, 3, vec, 1, SH_TUPLE_T, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_map_update( ro, key, 3, value, 5, &buffer, &size, token ).status == SH_ERR_ACCESS );
+    assert( shr_map_updatev( ro, key, 3, vec, 1, SH_TUPLE_T, &buffer, &size, token ).status == SH_ERR_ACCESS );
+    assert( shr_map_remove( ro, key, 3, &buffer, &size ).status == SH_ERR_ACCESS );
+    assert( shr_map_delete( ro, key, 3, &buffer, &size, token ).status == SH_ERR_ACCESS );
+    assert( shr_map_destroy( &ro ) == SH_ERR_ACCESS );
+    assert( ro != NULL );
+    assert( shr_map_count( ro ) == 1 );
+
+    // and every read works
+    item = shr_map_get( ro, key, 3, &buffer, &size );
+    assert( item.status == SH_OK && item.vlength == 5 && memcmp( item.value, value, 5 ) == 0 );
+    assert( item.token == token );
+    assert( shr_map_get_attr( ro, key, 3, &buffer, &size ).status == SH_OK );
+    assert( shr_map_get_select( ro, key, 3, 0, 1, 3, &buffer, &size ).status == SH_OK );
+    uint64_t cursor = 0;
+    item = shr_map_scan( ro, &cursor, NULL, 0, 0, 0, &buffer, &size );
+    assert( item.status == SH_OK && item.klength == 3 );
+    long seen = shr_map_changes( ro );
+    assert( seen >= 0 && shr_map_mark( ro ) >= 0 );
+
+    // it sees what a writable handle does, and can wake its own waiters
+    assert( shr_map_put( map, key, 3, "other", 5, &buffer, &size ).status == SH_OK );
+    assert( shr_map_changes( ro ) != seen );
+    item = shr_map_get( ro, key, 3, &buffer, &size );
+    assert( item.status == SH_OK && memcmp( item.value, "other", 5 ) == 0 );
+    seen = shr_map_changes( ro );
+    assert( shr_map_wake( ro ) == SH_OK );
+    struct timespec none = { 0 };
+    assert( shr_map_wait( ro, seen, &none ) == SH_OK );
+
+    assert( shr_map_close( &ro ) == SH_OK );
+    assert( shr_map_open_mode( &ro, "testmap", SM_READ_WRITE ) == SH_OK );
+    assert( !shr_map_is_read_only( ro ) );
+    assert( shr_map_close( &ro ) == SH_OK );
+
+    free( buffer );
+    assert( shr_map_destroy( &map ) == SH_OK );
+}
+
+
 int main( void ) {
 
     /*
@@ -2901,6 +2972,7 @@ int main( void ) {
     test_fail_when_full();
     test_scan();
     test_notify();
+    test_read_only();
 
     return 0;
 }
