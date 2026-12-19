@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.20.0 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
+Version: 0.20.1 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
 License: MIT
 
 The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
