@@ -74,12 +74,12 @@ Tests are located in `src/test/`:
 ### Performance/Stress Testing
 ```bash
 cd shrq_harness
-./shrq_harness <writers> <readers> <iterations_per_writer>
+./shrq_harness [-1] [-p] <ncpus> <threads_per_cpu> <iterations> [<size>]
 
-# Example: 4 writers, 4 readers, 530000 iterations each
-./shrq_harness 8 1 530000
+# Example: 8 cpus x 4 threads = 32 threads, half writers, half readers
+./shrq_harness 8 4 530000
 ```
-The harness validates correct ordering by summing integer values, prints `FAILED` and exits non-zero if the sums differ, and reports throughput. With `-1` every thread uses the creating handle instead of opening its own. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
+`<ncpus>` may not exceed the CPUs online, and the total thread count must be even. The harness validates correct ordering by summing integer values, prints `FAILED` and exits non-zero if the sums differ, and reports throughput. With `-1` every thread uses the creating handle instead of opening its own. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
 
 ```bash
 cd shrmap_harness
@@ -107,7 +107,7 @@ cd shrsl_harness
 The same checks as the map harness, plus a walk in order with `shr_sl_next` that must agree with the gets and the count and return keys in increasing order. Keys are `key-%08ld`, so most share their 8 byte prefix and every comparison reads the pair (K1). A put counts as an insert when it returns no old value. With a limit, `SH_ERR_LIMIT` (admission, E3) is counted as refused, not a failure. With one rule removed at a time (scratch copies, not kept), it fails or hangs for V2, V3, S3's link re-read, S7, S1, S6 and K2; it does not catch S3's token re-read, K1 or S5, whose windows are a few instructions wide.
 
 ### Continuous Integration
-`.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above `ROUNDS` times (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
+`.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above `ROUNDS` times (the queue harness with `<ncpus>` capped at `nproc` and more threads per CPU, the same total) (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
 
 ## Architecture
 

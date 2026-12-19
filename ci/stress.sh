@@ -30,12 +30,27 @@ q=shrq_harness/shrq_harness
 m=shrmap_harness/shrmap_harness
 s=shrsl_harness/shrsl_harness
 
+# The queue harness takes <cpus> <threads per cpu>, half of them writers,
+# and refuses more cpus than are online (CI runners have 4). Ask for at most
+# CAP cpus, with enough threads per cpu for TOTAL in all, kept even.
+cpus=$(nproc)
+qargs() {   # CAP TOTAL
+    c=$(( cpus < $1 ? cpus : $1 ))
+    t=$(( ($2 + c - 1) / c ))
+    if [ $(( c * t % 2 )) -ne 0 ]; then
+        t=$(( t + 1 ))
+    fi
+    echo "$c $t"
+}
+qbig=$(qargs 8 32)      # 8 4 with 8 cpus or more
+qpeek=$(qargs 4 8)      # 4 2 with 4 cpus or more
+
 i=1
 while [ $i -le "$ROUNDS" ]; do
     echo "--- round $i of $ROUNDS"
-    run $q 8 4 530000
-    run $q -1 8 4 530000
-    run $q -p 4 2 200000
+    run $q $qbig 530000
+    run $q -1 $qbig 530000
+    run $q -p $qpeek 200000
     run $m 8 2000 200000
     run $m 8 20000 200000 4194304
     run $m -f 8 20000 200000 4194304
