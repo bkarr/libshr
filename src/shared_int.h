@@ -39,6 +39,10 @@ typedef volatile long atomictype;
 #define SHR_OBJ_DIR "/dev/shm/"
 
 
+// musl's <limits.h> defines PAGE_SIZE as a macro, which would replace the
+// name of the constant below
+#undef PAGE_SIZE
+
 // define useful integer constants (mostly sizes and offsets)
 enum shr_constants
 {
