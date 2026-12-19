@@ -203,7 +203,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 - `AFS(mem, v)` - atomic fetch-and-sub
 - `ALOAD(mem)` - ordered (acquire) load of one word; every load of shared map state uses it
 - `ORDER_READS()` - makes later plain loads at least as new as earlier ones; brackets bulk reads such as `memcpy` of a pair
-- One code path on every architecture: the `__atomic_*` builtins with `__ATOMIC_ACQ_REL`
+- The `__atomic_*` builtins with `__ATOMIC_ACQ_REL`, except `DWCAS` on x86_64: `__sync_val_compare_and_swap`, which GCC inlines as `lock cmpxchg16b` (a full barrier). GCC never inlines a 16 byte `__atomic` compare and exchange; it calls libatomic, which on musl takes a mutex private to the process (not lock-free, not atomic between processes). `nm src/*.o | grep atomic_compare_exchange_16` shows a build that still calls it
 
 ### Build System Structure
 
@@ -248,7 +248,7 @@ The `sharedq` utility provides queue operations from the shell:
 
 **Current platform support:**
 - Requires the GCC/Clang `__atomic_*` builtins, including a 128-bit compare-and-exchange (linked with `-latomic`)
-- x86_64: needs the `cmpxchg16b` instruction (`-mcx16` flag)
+- x86_64: needs the `cmpxchg16b` instruction (`-mcx16` flag), inlined by `DWCAS`
 - ARM64: generic builds use `-march=armv8-a -moutline-atomics` (LSE detected at run time); the Graviton targets set `-mcpu` / `-march` for that core
 - Uses POSIX shared memory (`/dev/shm/`), semaphores, real-time signals
 - Originally developed for little-endian (big-endian untested)
