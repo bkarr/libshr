@@ -1,0 +1,76 @@
+name: ci
+on:
+  push: { branches: [master] }
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Build, unit tests and the stress harnesses on native runners of both
+  # architectures: no emulation, so the ARM job runs on a real weakly
+  # ordered memory model.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: uname -m && gcc --version | head -1 && nproc
+      - run: make all
+      - run: make check
+      - run: make examples
+      - name: Stress harnesses
+        run: sh ci/stress.sh
+
+  # The Graviton builds, on the ARM runner. Each builds, passes the unit tests
+  # and runs the harnesses, except graviton5: its -march=armv9.2-a may use
+  # instructions the runner's cores (Neoverse N2, Armv9.0) do not have, so it
+  # is only built.
+  graviton:
+    strategy:
+      fail-fast: false
+      matrix:
+        gen: ["2", "3", "4", "5"]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: make graviton${{ matrix.gen }}
+      - if: matrix.gen != '5'
+        run: make -C src GRAVITON=${{ matrix.gen }} check
+      - if: matrix.gen != '5'
+        name: Stress harnesses
+        run: ROUNDS=1 sh ci/stress.sh
+
+  # The RedHat 7 build (gnu99).
+  rh7:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make rh7
+
+  # musl, natively on Alpine on both architectures. Run with docker rather than
+  # as a job container: JavaScript actions such as checkout do not run in an
+  # Alpine container on an ARM runner. The default 64 MB /dev/shm of a
+  # container is too small for the harnesses.
+  musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and stress on Alpine
+        run: |
+          docker run --rm --shm-size=1g -v "$PWD":/w -w /w alpine:3.21 sh -c '
+            set -e
+            apk add --no-cache bash gcc make musl-dev linux-headers
+            uname -m && gcc --version | head -1
+            make all
+            make check
+            sh ci/stress.sh
+          '

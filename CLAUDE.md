@@ -106,6 +106,9 @@ cd shrsl_harness
 ```
 The same checks as the map harness, plus a walk in order with `shr_sl_next` that must agree with the gets and the count and return keys in increasing order. Keys are `key-%08ld`, so most share their 8 byte prefix and every comparison reads the pair (K1). A put counts as an insert when it returns no old value. With a limit, `SH_ERR_LIMIT` (admission, E3) is counted as refused, not a failure. With one rule removed at a time (scratch copies, not kept), it fails or hangs for V2, V3, S3's link re-read, S7, S1, S6 and K2; it does not catch S3's token re-read, K1 or S5, whose windows are a few instructions wide.
 
+### Continuous Integration
+`.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above `ROUNDS` times (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
+
 ## Architecture
 
 ### Core Components
