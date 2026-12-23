@@ -83,7 +83,7 @@ static bool one_handle;         // every thread uses the creator's handle
 static bool fail_full;          // the map refuses at its limit rather than evicting
 static bool scanning;           // a scanner thread runs alongside the workers
 static bool watching;           // a watcher thread follows changes alongside the workers
-static long *watched;           // per key: latest token the watcher saw
+static long *watched;           // per key: token the watcher was last returned
 static long watch_rounds;       // its scans
 static long watch_errors;       // wrong keys or values it was returned
 static volatile int workers_done;
@@ -373,9 +373,10 @@ static void *watcher(void *arg)
                 watch_errors++;
                 continue;
             }
-            if (item.token > watched[k]) {
-                watched[k] = item.token;
-            }
+            // the last returned, not the highest: a write draws its token
+            // before it publishes, so of two writes of a key the one with
+            // the lower token can take effect last
+            watched[k] = item.token;
         }
         watch_rounds++;
         after = mark;

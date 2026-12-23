@@ -3651,6 +3651,10 @@ extern long shr_map_changes(
             shr_map_wait( map, seen, &timeout );
         }
 
+    Of two entries returned for one key, the later one returned is the newer,
+    even if its token is lower: a write draws its token before it publishes,
+    so two writes of a key can take effect in the other order.
+
     Removed keys are not reported by a scan; shr_map_wait still wakes for
     them.  The mark rises only when a call ends with no other call in
     progress, so under constant overlapping calls, or after a process has
