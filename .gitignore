@@ -45,6 +45,7 @@ test_internal
 test_shared
 sharedq/sharedq
 shrq_harness/shrq_harness
+shrq_harness/shrq_killtest
 sharedmap/sharedmap
 sharedsl/sharedsl
 shrmap_harness/shrmap_harness

@@ -5,7 +5,7 @@
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance inter-process communication (IPC). The library is designed for concurrent access by multiple processes and threads without traditional locking mechanisms.
 
 **Version:** 0.17.3
-**Memory Layout Version:** 3 (QVERSION)
+**Memory Layout Version:** 4 (QVERSION)
 
 ---
 
@@ -174,7 +174,7 @@ The shared memory begins with a fixed header:
 | 4 | `FREE_HEAD` | Free list head pointer |
 | 5 | `FREE_HD_CNT` | Free list head generation counter |
 | 6 | `DATA_ALLOC` | Next allocation position |
-| 7 | `COUNT` | Item count |
+| 7 | `COUNT` | Item count (maps and skiplists; a queue derives it from its list) |
 | 8 | `BUFFER` | Max buffer size needed |
 | 9 | `FLAGS` | Configuration flags |
 | 10 | `ID_CNTR` | Unique ID/generation counter |
@@ -312,7 +312,8 @@ Extends base header with queue-specific slots:
 | BASE+34 | `LEVEL` | Depth event level |
 | BASE+35 | `MAX_DEPTH` | Maximum queue depth |
 | BASE+36-39 | `EVNT_SEM` | Event semaphore |
-| BASE+40-53 | `AVAIL` | Available slots |
+| BASE+40 | `PRODS` | Count of `shr_q_prod` calls |
+| BASE+41-53 | `AVAIL` | Available slots |
 | BASE+54 | `HDR_END` | End of header |
 
 ### Queue Structure
@@ -332,7 +333,7 @@ Each queue node occupies 4 slots (`NODE_SIZE`):
 |--------|---------|
 | 0 | Next node pointer |
 | 1 | Generation counter |
-| 2 | Event type (for event nodes) |
+| 2 | Event type (event nodes), sequence number (item nodes), or depth of the stack from this node down (stack nodes) |
 | 3 | Data slot pointer |
 
 ### Data Item Layout
@@ -353,20 +354,21 @@ Each queue node occupies 4 slots (`NODE_SIZE`):
 ```
 1. Validate arguments and mode
 2. guard_q_memory() - increment accessor count
-3. enq_gate_try() - acquire semaphore (non-blocking)
-   - Returns SH_ERR_LIMIT if queue full
+3. take_token() - take an ENQ_SEM token if there is one
+   - queue_depth() at MAX_DEPTH: SH_ERR_LIMIT (the waiting forms sleep_on()
+     ENQ_SEM and look again)
 4. copy_value() - allocate data slots and copy value
    - calc_data_slots() - calculate slots needed
    - alloc_data_slots() - allocate memory
    - Copy data with timestamp and unique ID
 5. enq_data() - add to queue
    - alloc_idx_slots() - allocate queue node
-   - Check if adaptive LIFO enabled and count >= level
+   - Check if adaptive LIFO enabled and depth >= level
      - Yes: lifo_add() - push to stack
-     - No: fifo_add() - append to tail via add_end()
-   - AFA to increment COUNT
+     - No: fifo_add() - number the node and append it to the tail
+     - Both test the depth limit again just before the DWCAS
    - post_process_enq() - handle events
-6. deq_release_gate() - release dequeue semaphore
+6. deq_release_gate() - post DEQ_SEM, to wake a sleeper
 7. check_for_level_event() - generate level event if needed
 8. unguard_q_memory() - decrement accessor count
 ```
@@ -376,16 +378,16 @@ Each queue node occupies 4 slots (`NODE_SIZE`):
 ```
 1. Validate arguments and mode
 2. guard_q_memory() - increment accessor count
-3. deq_gate_try() - acquire semaphore (non-blocking)
-   - Returns SH_ERR_EMPTY if queue empty
-   - Signals CALL listener if registered
-4. deq() - remove from queue
+3. take_token() - take a DEQ_SEM token if there is one
+4. deq() - remove from queue, whether there was a token or not
+   - SH_ERR_EMPTY if the list is empty (confirmed_empty()); signals the CALL
+     listener if registered. The waiting forms sleep_on() DEQ_SEM and look again
    - Loop until successful:
      - If STACK_HEAD != 0: lifo_remove() from stack
      - Else: fifo_remove() from head
    - safely_copy_data() - copy to caller's buffer
    - post_process_deq() - free slots, handle events
-5. enq_release_gate() - release enqueue semaphore
+5. enq_release_gate() - post ENQ_SEM, to wake a sleeper
 6. unguard_q_memory() - decrement accessor count
 7. Return sq_item_s with data
 ```
@@ -436,19 +438,41 @@ Three notification channels:
 
 Signals sent via `sigqueue()` with value payload.
 
-### Semaphore-Based Flow Control
+### Flow Control and Killed Processes
 
-Three semaphores manage queue access:
+A process can be killed between any two steps of a call, so nothing that is
+changed in a step of its own can be relied on to agree with the list. Only the
+list says what is on the queue (rules C1-C5, in `spec/queue_crash.qnt` and above
+`help_tail()` in `src/shared_q.c`):
+
+- **C1** Each item's node carries a sequence number, one more than that of the
+  node before it, written before the DWCAS that links it. `HEAD_CNT` goes up by
+  one per remove, so the depth is the last node's number less `HEAD_CNT`.
+- **C2** An add tests its number against `HEAD_CNT` before it links.
+- **C3** A remove looks at the list, moves on a `TAIL` that was left one node
+  behind, and believes "empty" only if `HEAD_CNT` has not changed meanwhile.
+- **C4** Semaphores only wake sleepers. A call takes a token if there is one
+  *before* it looks at the list. Taken after, it could be the token posted for
+  a sleeper.
+- **C5** A sleeper looks again every second (`RECHECK_SEC`), since the process
+  that should have woken it may be dead.
+
+What a kill still costs: the item a reader had already taken, the memory of one
+item and node, and an event whose subscription was cleared but which was not yet
+queued. In adaptive LIFO mode the depth limit is tested against two lists, so
+adds at the same moment can pass it by the number of adders.
+
+Three semaphores:
 
 | Semaphore | Initial Value | Purpose |
 |-----------|---------------|---------|
-| `DEQ_SEM` | 0 | Blocks dequeue when empty |
-| `ENQ_SEM` | max_depth | Blocks enqueue when full |
-| `EVNT_SEM` | 0 | Blocks event wait when no events |
+| `DEQ_SEM` | 0 | Wakes a remove waiting on an empty queue |
+| `ENQ_SEM` | max_depth | Wakes an add waiting on a full queue |
+| `EVNT_SEM` | 0 | Wakes a wait for an event |
 
 Operations:
-- Enqueue: `sem_wait(ENQ_SEM)`, then `sem_post(DEQ_SEM)`
-- Dequeue: `sem_wait(DEQ_SEM)`, then `sem_post(ENQ_SEM)`
+- Enqueue: `sem_trywait(ENQ_SEM)`, link the item, `sem_post(DEQ_SEM)`
+- Dequeue: `sem_trywait(DEQ_SEM)`, unlink an item, `sem_post(ENQ_SEM)`
 
 ### CoDel Algorithm Support
 
@@ -599,7 +623,7 @@ Queues are identified by a 4-byte tag:
 
 `is_valid_queue()` verifies:
 1. TAG matches expected value
-2. VERSION equals QVERSION (3)
+2. VERSION equals QVERSION (4); there is no migration, a queue of another version is refused
 
 ---
 

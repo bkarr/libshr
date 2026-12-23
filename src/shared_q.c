@@ -63,9 +63,11 @@ THE SOFTWARE.
 enum shr_q_constants
 {
 
-    QVERSION = 3,           // queue memory layout version - spread head and tail to different cache lines
+    QVERSION = 4,           // queue memory layout version - items carry sequence numbers
     NODE_SIZE = 4,          // node slot count
-    EVENT_OFFSET = 2,       // offset in node for event for queued item
+    EVENT_OFFSET = 2,       // offset in node for event, in the event queue
+    SEQ_OFFSET = 2,         // offset in node for sequence number, in the item
+                            // queue, or for depth, in the stack
     VALUE_OFFSET = 3,       // offset in node for data slot for queued item
 
 };
@@ -122,8 +124,9 @@ enum shr_q_disp
     LEVEL,                          // queue depth event level
     MAX_DEPTH,                      // queue max depth limit
     EVNT_SEM,                       // event semaphore
-    AVAIL = (EVNT_SEM + 4),         // next avail free slot
-    HDR_END = (AVAIL + 14),         // end of queue header
+    PRODS = (EVNT_SEM + 4),         // count of shr_q_prod calls
+    AVAIL,                          // next avail free slot
+    HDR_END = (AVAIL + 13),         // end of queue header
 
 };
 
@@ -193,6 +196,7 @@ static sh_status_e format_as_queue(
 
     // init data queue
     prime_list( (shr_base_s*)q, NODE_SIZE, HEAD, HEAD_CNT, TAIL, TAIL_CNT );
+    array[ array[ HEAD ] + SEQ_OFFSET ] = array[ HEAD_CNT ];
 
     return SH_OK;
 }
@@ -345,10 +349,13 @@ static long copy_vector(
 }
 
 
+static long queue_depth( shr_q_s *q );
+
+
 static void signal_arrival(
 
     shr_q_s *q,
-    long prev_count     // COUNT before this add; 0 => added to empty queue
+    long prev_count     // items before this one; 0 => added to empty queue
 
 )   {
 
@@ -359,9 +366,7 @@ static void signal_arrival(
         return;
     }
 
-    int sval = -1;
-    (void)sem_getvalue( (sem_t*)&array[ DEQ_SEM ], &sval );
-    union sigval sv = { .sival_int = sval };
+    union sigval sv = { .sival_int = queue_depth( q ) };
 
     if ( prev_count == 0 ) {
 
@@ -584,7 +589,149 @@ static void update_empty_timestamp(
 }
 
 
-static void lifo_add(
+/*
+    Crash tolerance (rules C1-C5 in spec/queue_crash.qnt). A process can be
+    killed between any two steps of a call, so only the list says what is on
+    the queue:
+
+    C1  an item's node carries a sequence number, one more than that of the
+        node before it, written before the DWCAS that links it. HEAD_CNT goes
+        up by one per remove, so it is the number of the dummy node, and the
+        depth is the last node's number less HEAD_CNT. A node on the stack
+        carries the depth of the stack from it down
+    C2  an add tests its number against HEAD_CNT before it links
+    C3  a remove looks at the list to see if there is an item, moves on a TAIL
+        left a node behind, and believes "empty" only if HEAD has not moved
+    C4  semaphores only wake sleepers. A call takes a token if there is one,
+        BEFORE it looks at the list, and looks whether it got one or not
+    C5  a sleeper looks again every RECHECK_SEC, as whoever should have woken
+        it may be dead
+*/
+#define RECHECK_SEC 1
+
+
+/*
+    help_tail -- move a tail on if it is a node behind the end of its list
+
+    returns true if it was behind
+*/
+static bool help_tail(
+
+    shr_q_s *q,         // pointer to queue, not NULL
+    long tail           // tail slot of list
+
+)   {
+
+    long *array = q->current->array;
+    DWORD before = { .low = ALOAD( &array[ tail ] ),
+                     .high = ALOAD( &array[ tail + 1 ] ) };
+    long last = before.low;
+    view_s view = insure_in_range( (shr_base_s*) q, last );
+    long *node = view.extent->array;
+    DWORD after = { .low = ALOAD( &node[ last ] ),
+                    .high = ALOAD( &node[ last + 1 ] ) };
+
+    if ( after.low == before.low || (long) after.low < HDR_END ) {
+
+        // at the end, or no longer the last node: the tail has moved on
+        return after.low != before.low;
+    }
+
+    (void) DWCAS( (DWORD*) &array[ tail ], &before, after );
+    return true;
+}
+
+
+/*
+    queue_depth -- number of items on the item queue and the stack at one
+    moment, from the list itself (C1)
+*/
+static long queue_depth(
+
+    shr_q_s *q          // pointer to queue, not NULL
+
+)   {
+
+    while ( true ) {
+
+        long *array = q->current->array;
+        long head_cnt = ALOAD( &array[ HEAD_CNT ] );
+        long stack_cnt = ALOAD( &array[ STACK_HD_CNT ] );
+        long top = ALOAD( &array[ STACK_HEAD ] );
+        long tail_cnt = ALOAD( &array[ TAIL_CNT ] );
+        long last = ALOAD( &array[ TAIL ] );
+        long depth = 0;
+
+        view_s view = insure_in_range( (shr_base_s*) q, last + SEQ_OFFSET );
+        depth = ALOAD( &view.extent->array[ last + SEQ_OFFSET ] ) - head_cnt;
+
+        if ( ALOAD( &view.extent->array[ last ] ) != last ) {
+
+            depth++;    // linked, but the tail not yet moved on
+        }
+
+        if ( top != 0 ) {
+
+            view = insure_in_range( (shr_base_s*) q, top + SEQ_OFFSET );
+            depth += ALOAD( &view.extent->array[ top + SEQ_OFFSET ] );
+        }
+
+        ORDER_READS();
+
+        if ( ALOAD( &array[ HEAD_CNT ] ) == head_cnt &&
+             ALOAD( &array[ TAIL_CNT ] ) == tail_cnt &&
+             ALOAD( &array[ TAIL ] ) == last &&
+             ALOAD( &array[ STACK_HD_CNT ] ) == stack_cnt &&
+             ALOAD( &array[ STACK_HEAD ] ) == top ) {
+
+            return depth;
+        }
+
+        SPIN_PAUSE();
+    }
+}
+
+
+/*
+    stack_depth -- number of items on the stack
+*/
+static long stack_depth(
+
+    shr_q_s *q          // pointer to queue, not NULL
+
+)   {
+
+    while ( true ) {
+
+        long *array = q->current->array;
+        long cnt = ALOAD( &array[ STACK_HD_CNT ] );
+        long top = ALOAD( &array[ STACK_HEAD ] );
+
+        if ( top == 0 ) {
+
+            return 0;
+        }
+
+        view_s view = insure_in_range( (shr_base_s*) q, top + SEQ_OFFSET );
+        long depth = ALOAD( &view.extent->array[ top + SEQ_OFFSET ] );
+        ORDER_READS();
+
+        if ( ALOAD( &array[ STACK_HD_CNT ] ) == cnt ) {
+
+            return depth;
+        }
+
+        SPIN_PAUSE();
+    }
+}
+
+
+/*
+    lifo_add -- push node on the stack
+
+    returns depth of the queue with it, or 0 if the queue is full
+*/
+static long lifo_add(
 
     shr_q_s *q,         // pointer to queue struct -- not NULL
     long slot           // slot reference
@@ -596,16 +743,37 @@ static void lifo_add(
 
     DWORD stack_before;
     DWORD stack_after;
+    long depth;
 
     do {
 
-        array[ slot ] = array[ STACK_HEAD ];
-        array[ slot + 1 ] = array[ STACK_HD_CNT ];
-        stack_before = *( (DWORD *) &array[ slot ] );
+        depth = queue_depth( q ) + 1;
+
+        if ( depth > (long) array[ MAX_DEPTH ] ) {
+
+            return 0;
+        }
+
+        stack_before.high = ALOAD( &array[ STACK_HD_CNT ] );
+        stack_before.low = ALOAD( &array[ STACK_HEAD ] );
+        long below = 0;
+
+        if ( stack_before.low != 0 ) {
+
+            view = insure_in_range( (shr_base_s*) q,
+                                    stack_before.low + SEQ_OFFSET );
+            below = ALOAD( &view.extent->array[ stack_before.low + SEQ_OFFSET ] );
+        }
+
+        array[ slot ] = stack_before.low;
+        array[ slot + 1 ] = stack_before.high;
+        array[ slot + SEQ_OFFSET ] = below + 1;
         stack_after.low = slot;
         stack_after.high = stack_before.high + 1;
 
     } while ( !DWCAS( (DWORD*) &array[ STACK_HEAD ], &stack_before, stack_after ) );
+
+    return depth;
 }
 
 
@@ -613,6 +781,7 @@ static void post_process_enq(
 
     shr_q_s *q,         // pointer to queue, not NULL
     long count,         // prev count on queue
+    long depth,         // depth with the item when it was linked
     DWORD curr_time     // current item time stamp
 
 )   {
@@ -640,7 +809,7 @@ static void post_process_enq(
         need_signal |= add_event( q, SQ_EVNT_NONEMPTY );
     }
 
-    if ( count == array[ MAX_DEPTH ] - 1 ) {
+    if ( depth >= array[ MAX_DEPTH ] ) {
 
         need_signal |= add_event( q, SQ_EVNT_LIMIT );
     }
@@ -656,15 +825,68 @@ static void post_process_enq(
 }
 
 
-static inline void fifo_add(
+/*
+    fifo_add -- append node to end of the item queue: add_end, with the node's
+    sequence number set (C1) and the depth limit tested (C2)
+
+    returns depth of the queue with it, or 0 if the queue is full
+*/
+static long fifo_add(
 
     shr_q_s *q,         // pointer to queue, not NULL
-    long slot          // slot reference
+    long slot           // slot reference
 
 )   {
 
-    // append node to end of queue
-    add_end( (shr_base_s*) q, slot, TAIL );
+    view_s view = insure_in_range( (shr_base_s*) q, slot );
+    atomictype *node = (atomictype*) view.extent->array;
+    atomictype *array = node;
+    long gen = AFA( &array[ ID_CNTR ], 1 );
+    node[ slot ] = slot;
+    node[ slot + 1 ] = gen;
+    DWORD next_after = { .low = slot, .high = gen };
+
+    while ( true ) {
+
+        DWORD tail_before = { .low = ALOAD( &array[ TAIL ] ),
+                              .high = ALOAD( &array[ TAIL_CNT ] ) };
+        long last = tail_before.low;
+        view = insure_in_range( (shr_base_s*) q, last + SEQ_OFFSET );
+        atomictype *prev = (atomictype*) view.extent->array;
+
+        if ( ALOAD( &prev[ last ] ) == last ) {
+
+            long seq = ALOAD( &prev[ last + SEQ_OFFSET ] ) + 1;
+            long depth = seq - ALOAD( &array[ HEAD_CNT ] ) + stack_depth( q );
+
+            if ( depth > (long) array[ MAX_DEPTH ] ) {
+
+                ORDER_READS();
+
+                if ( ALOAD( &array[ TAIL ] ) == last &&
+                     ALOAD( &array[ TAIL_CNT ] ) == tail_before.high ) {
+
+                    return 0;
+                }
+
+                continue;   // last was reused, and seq not a number of ours
+            }
+
+            node[ slot + SEQ_OFFSET ] = seq;
+
+            if ( DWCAS( (DWORD*) &prev[ last ], &tail_before, next_after ) ) {
+
+                (void) DWCAS( (DWORD*) &array[ TAIL ], &tail_before, next_after );
+                return depth;
+            }
+
+        } else {
+
+            (void) help_tail( q, TAIL );
+        }
+
+        SPIN_PAUSE();
+    }
 }
 
 
@@ -673,7 +895,7 @@ static sh_status_e enq_data(
     shr_q_s *q,         // pointer to queue, not NULL
     long data_slot,     // data to be added to queue
     DWORD curr_time,    // timestamp of the data
-    long *prev_count    // out: COUNT before this add
+    long *prev_count    // out: items before this one
 
 )   {
 
@@ -694,19 +916,35 @@ static sh_status_e enq_data(
     // point queue node to data slot
     array[ node + VALUE_OFFSET ] = data_slot;
 
-    if ( is_adaptive_lifo( array ) && ( array[ COUNT ] >= array[ LEVEL ] ) ) {
+    long depth;
 
-        lifo_add( q, node );
+    if ( is_adaptive_lifo( array ) && queue_depth( q ) >= array[ LEVEL ] ) {
+
+        depth = lifo_add( q, node );
 
     } else {
 
-        fifo_add( q, node );
+        depth = fifo_add( q, node );
     }
 
-    long count = AFA( &array[ COUNT ], 1 );
+    if ( depth == 0 ) {
+
+        add_end( (shr_base_s*) q, node, FREE_TAIL );
+        free_data_slots( (shr_base_s*) q, data_slot );
+        return SH_ERR_LIMIT;
+    }
+
+    // items before this one now: 0 or less if it is, or was, at the front
+    long count = queue_depth( q ) - 1;
+
+    if ( count < 0 ) {
+
+        count = 0;
+    }
+
     *prev_count = count;
 
-    post_process_enq( q, count, curr_time );
+    post_process_enq( q, count, depth, curr_time );
 
     release_prev_extents( (shr_base_s*) q );
 
@@ -720,7 +958,7 @@ static sh_status_e enq(
     void *value,        // pointer to item, not NULL
     size_t length,      // length of item
     sh_type_e type,     // data type
-    long *prev_count    // out: COUNT before this add
+    long *prev_count    // out: items before this one
 
 )   {
 
@@ -756,7 +994,7 @@ static sh_status_e enqv(
     sh_vec_s *vector,   // pointer to vector of items -- not NULL
     int vcnt,           // count of vector array -- must be >= 2
     sh_type_e type,     // data type represented by vector
-    long *prev_count    // out: COUNT before this add
+    long *prev_count    // out: items before this one
 
 )   {
 
@@ -1203,9 +1441,9 @@ static void post_process_deq(
 
     view_s view = { .extent = q->current };
     long *array = view.extent->array;
-    long count = AFS( (atomictype*)&array[ COUNT ], 1 );
+    long count = queue_depth( q );   // without the item
 
-    if ( is_codel_active( array ) && count == 1 ) {
+    if ( is_codel_active( array ) && count == 0 ) {
 
         clear_empty_timestamp( array );
     }
@@ -1214,7 +1452,7 @@ static void post_process_deq(
                    item_exceeds_delay( q, data_slot, array );
     bool need_signal = false;
 
-    if ( count == 1 ) {
+    if ( count == 0 ) {
 
         need_signal |= add_event( q, SQ_EVNT_EMPTY );
     }
@@ -1245,37 +1483,42 @@ static void post_process_deq(
 /*
     confirmed_empty -- recheck an apparently empty queue with ordered reads
 
-    The fast check in deq() reads HEAD and TAIL with two independent plain
-    loads. On a weakly ordered CPU (ARM) the TAIL load may return an older
-    value than the HEAD load, so a caller holding a DEQ_SEM token can see
-    HEAD == TAIL while an item is queued. Reading the stack head, then HEAD,
-    then TAIL with ORDER_READS() between them makes each read at least as new
-    as the one before, so equality here means the queue really was empty.
-
-    A genuinely empty queue with a token held is legitimate (shr_q_prod), so
-    the caller must still be able to return SH_ERR_EMPTY rather than retry
-    forever.
+    The fast check in deq() reads HEAD and TAIL with two plain loads, which
+    on a weakly ordered CPU (ARM) may be of different ages. Here each read is
+    at least as new as the one before, a TAIL that a dead writer left one node
+    behind is moved on, and HEAD_CNT and STACK_HD_CNT must not have changed at
+    the end: the node HEAD named may have been removed, reused, and be the last
+    node of a queue that is not empty (spec/queue_crash.qnt, new_no_recheck).
 
     returns true if queue is empty, otherwise, false
 */
 static bool confirmed_empty(
 
-    long *array     // active q array
+    shr_q_s *q      // pointer to queue
 
 )   {
 
-    atomictype *mem = (atomictype*) array;
+    long *array = q->current->array;
+    long stack_cnt = ALOAD( &array[ STACK_HD_CNT ] );
 
-    if ( mem[ STACK_HEAD ] != 0 ) {
+    if ( ALOAD( &array[ STACK_HEAD ] ) != 0 ) {
 
         return false;
 
     }
 
+    long gen = ALOAD( &array[ HEAD_CNT ] );
+    long head = ALOAD( &array[ HEAD ] );
     ORDER_READS();
-    long head = mem[ HEAD ];
+
+    if ( head != ALOAD( &array[ TAIL ] ) || help_tail( q, TAIL ) ) {
+
+        return false;
+    }
+
     ORDER_READS();
-    return head == mem[ TAIL ];
+    return ALOAD( &array[ HEAD_CNT ] ) == gen &&
+           ALOAD( &array[ STACK_HD_CNT ] ) == stack_cnt;
 }
 
 
@@ -1299,7 +1542,7 @@ static sq_item_s deq(
             long head = array[ HEAD ];
             if (head == array[ TAIL ] ) {
 
-                if ( !confirmed_empty( array ) ) {
+                if ( !confirmed_empty( q ) ) {
 
                     continue;   // stale read, try again
 
@@ -1354,6 +1597,56 @@ static sq_event_e next_event(
 }
 
 
+/*
+    take_event -- remove the first event of the event queue
+
+    As for items, the list and not EVNT_SEM says whether there is one (C3).
+
+    returns the event, or SQ_EVNT_NONE if there is none
+*/
+static sq_event_e take_event(
+
+    shr_q_s *q          // pointer to queue
+
+)   {
+
+    while ( true ) {
+
+        long *array = q->current->array;
+        long gen = ALOAD( &array[ EVENT_HD_CNT ] );
+        long head = ALOAD( &array[ EVENT_HEAD ] );
+        ORDER_READS();      // as in fifo_remove
+
+        if ( head == ALOAD( &array[ EVENT_TAIL ] ) ) {
+
+            if ( help_tail( q, EVENT_TAIL ) ) {
+
+                continue;
+            }
+
+            ORDER_READS();
+
+            if ( ALOAD( &array[ EVENT_HD_CNT ] ) == gen ) {
+
+                return SQ_EVNT_NONE;
+            }
+
+            continue;
+        }
+
+        sq_event_e event = next_event( q, head );
+
+        if ( remove_front( (shr_base_s*) q, head, gen, EVENT_HEAD,
+                           EVENT_TAIL ) != 0 ) {
+
+            // free queue node
+            add_end( (shr_base_s*) q, head, FREE_TAIL );
+            return event;
+        }
+    }
+}
+
+
 static void check_for_level_event(
 
     shr_q_s *q          // pointer to queue
@@ -1374,7 +1667,7 @@ static void check_for_level_event(
         return;
     }
 
-    if ( array[ COUNT ] >= level && add_event( q, SQ_EVNT_LEVEL ) ) {
+    if ( queue_depth( q ) >= level && add_event( q, SQ_EVNT_LEVEL ) ) {
 
         signal_event( q );
     }
@@ -1462,22 +1755,18 @@ static sh_status_e release_semaphores(
 }
 
 
-static sh_status_e deq_gate_try(
+/*
+    take_token -- take a token if there is one (C4)
+*/
+static sh_status_e take_token(
 
-    shr_q_s *q          // pointer to queue
+    long *sem           // semaphore
 
 )   {
 
-    long *array = q->current->array;
-
-    while ( sem_trywait( (sem_t*) &array[ DEQ_SEM ] ) < 0 ) {
+    while ( sem_trywait( (sem_t*) sem ) < 0 ) {
 
         if ( errno == EAGAIN ) {
-
-            if ( is_call_monitored( array ) ) {
-
-                signal_call( q );
-            }
 
             return SH_ERR_EMPTY;
         }
@@ -1492,136 +1781,35 @@ static sh_status_e deq_gate_try(
 }
 
 
-static sh_status_e deq_gate_blk(
+/*
+    sleep_on -- sleep until there is a token, and take it, but no longer than
+    RECHECK_SEC (C5) or until deadline
 
-    shr_q_s *q          // pointer to queue
+    returns SH_OK to look again, SH_ERR_EMPTY once deadline has passed
+*/
+static sh_status_e sleep_on(
 
-)   {
-
-    long *array = q->current->array;
-
-    (void) AFA( &array[ CALL_BLOCKS ], 1 );
-
-    if ( is_call_monitored( array ) ) {
-        signal_call( q );
-    }
-
-    while ( sem_wait( (sem_t*) &array[ DEQ_SEM ] ) < 0 ) {
-
-        if ( errno == EINVAL ) {
-
-            (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
-            return SH_ERR_STATE;
-        }
-    }
-
-    (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
-    return SH_OK;
-}
-
-
-static sh_status_e deq_gate_tm(
-
-    shr_q_s *q,                 // pointer to queue
-    struct timespec *timeout    // timeout value -- not NULL
+    long *sem,                  // semaphore
+    struct timespec *deadline   // absolute time, or NULL for none
 
 )   {
 
-    long *array = q->current->array;
+    struct timespec until;
+    clock_gettime( CLOCK_REALTIME, &until );
+    until.tv_sec += RECHECK_SEC;
+    bool last = false;
 
-    (void) AFA( &array[ CALL_BLOCKS ], 1 );
+    if ( deadline != NULL && timespeccmp( deadline, &until, < ) ) {
 
-    if ( is_call_monitored( array ) ) {
-
-        signal_call( q );
+        until = *deadline;
+        last = true;
     }
 
-    struct timespec ts;
-    clock_gettime( CLOCK_REALTIME, &ts );
-    timespecadd( &ts, timeout, &ts );
-
-    while ( sem_timedwait( (sem_t*) &array[ DEQ_SEM ], &ts ) < 0 ) {
+    while ( sem_timedwait( (sem_t*) sem, &until ) < 0 ) {
 
         if ( errno == ETIMEDOUT ) {
 
-            (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
-            return SH_ERR_EMPTY;
-        }
-
-        if ( errno == EINVAL ) {
-
-            (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
-            return SH_ERR_STATE;
-        }
-    }
-
-    (void) AFA( &array[ CALL_UNBLOCKS ], 1 );
-    return SH_OK;
-}
-
-
-static sh_status_e enq_gate_try(
-
-    shr_q_s *q          // pointer to queue
-
-)   {
-
-    long *array = q->current->array;
-
-    while ( sem_trywait( (sem_t*) &array[ ENQ_SEM ] ) < 0 ) {
-
-        if ( errno == EAGAIN ) {
-
-            return SH_ERR_LIMIT;
-        }
-
-        if ( errno == EINVAL ) {
-
-            return SH_ERR_STATE;
-        }
-    }
-
-    return SH_OK;
-}
-
-
-static sh_status_e enq_gate_blk(
-
-    shr_q_s *q          // pointer to queue
-
-)   {
-
-    long *array = q->current->array;
-
-    while ( sem_wait( (sem_t*) &array[ ENQ_SEM ] ) < 0 ) {
-
-        if ( errno == EINVAL ) {
-
-            return SH_ERR_STATE;
-        }
-    }
-
-    return SH_OK;
-}
-
-
-static sh_status_e enq_gate_tm(
-
-    shr_q_s *q,                 // pointer to queue
-    struct timespec *timeout    // timeout value -- not NULL
-
-)   {
-
-    long *array = q->current->array;
-    struct timespec ts;
-    clock_gettime( CLOCK_REALTIME, &ts );
-    timespecadd( &ts, timeout, &ts );
-
-    while ( sem_timedwait( (sem_t*) &array[ ENQ_SEM ], &ts ) < 0 ) {
-
-        if ( errno == ETIMEDOUT ) {
-
-            return SH_ERR_LIMIT;
+            return last ? SH_ERR_EMPTY : SH_OK;
         }
 
         if ( errno == EINVAL ) {
@@ -1648,6 +1836,11 @@ static sh_status_e deq_release_gate(
 
             return SH_ERR_STATE;
         }
+
+        if ( errno == EOVERFLOW ) {
+
+            break;  // plenty
+        }
     }
 
     return SH_OK;
@@ -1667,6 +1860,11 @@ static sh_status_e enq_release_gate(
         if ( errno == EINVAL ) {
 
             return SH_ERR_STATE;
+        }
+
+        if ( errno == EOVERFLOW ) {
+
+            break;  // plenty
         }
     }
 
@@ -1719,7 +1917,14 @@ static int read_first_item(
 
         if ( top == ALOAD( &array[ TAIL ] ) ) {
 
-            return 0;
+            if ( help_tail( q, TAIL ) ) {
+
+                return -1;
+            }
+
+            // empty only if top was still the head (C3)
+            ORDER_READS();
+            return ALOAD( &array[ counter ] ) == gen ? 0 : -1;
         }
 
         // the node after the dummy holds the first item
@@ -1805,6 +2010,179 @@ static inline void unguard_q_memory(
 )   {
 
     (void) AFS( &q->accessors, 1 );
+}
+
+
+/*
+    add_item -- body of every add: value, or vector if not NULL
+*/
+static sh_status_e add_item(
+
+    shr_q_s *q,                 // pointer to queue -- not NULL
+    void *value,                // item, if no vector
+    size_t length,              // length of item
+    sh_vec_s *vector,           // vector, or NULL
+    int vcnt,                   // count of vector
+    sh_type_e type,             // type of vector
+    bool wait,                  // sleep while full
+    struct timespec *timeout    // for no longer than this, or NULL
+
+)   {
+
+    struct timespec deadline;
+
+    if ( timeout != NULL ) {
+
+        clock_gettime( CLOCK_REALTIME, &deadline );
+        timespecadd( &deadline, timeout, &deadline );
+    }
+
+    guard_q_memory( q );
+
+    long prev_count = 0;
+    sh_status_e status = take_token( &q->current->array[ ENQ_SEM ] );
+    bool expired = false;
+
+    while ( status != SH_ERR_STATE ) {
+
+        if ( queue_depth( q ) >= q->current->array[ MAX_DEPTH ] ) {
+
+            status = SH_ERR_LIMIT;
+
+        } else if ( vector != NULL ) {
+
+            status = ( vcnt == 1 ) ?
+                enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type,
+                     &prev_count ) :
+                enqv( q, vector, vcnt, type, &prev_count );
+
+        } else {
+
+            status = enq( q, value, length, SH_OBJ_T, &prev_count );
+        }
+
+        if ( status != SH_ERR_LIMIT || !wait || expired ) {
+
+            break;
+        }
+
+        status = sleep_on( &q->current->array[ ENQ_SEM ],
+                           timeout ? &deadline : NULL );
+        expired = ( status == SH_ERR_EMPTY );   // one last look
+    }
+
+    if ( status == SH_OK ) {
+
+        status = deq_release_gate( q );
+
+        if ( status == SH_OK ) {
+
+            signal_arrival( q, prev_count );
+            check_for_level_event( q );
+        }
+
+    } else if ( status != SH_ERR_LIMIT && status != SH_ERR_STATE ) {
+
+        enq_release_gate( q );  // the room is still there for another
+    }
+
+    unguard_q_memory( q );
+    return status;
+}
+
+
+/*
+    remove_item -- body of every remove
+*/
+static sq_item_s remove_item(
+
+    shr_q_s *q,                 // pointer to queue -- not NULL
+    void **buffer,              // address of buffer pointer -- not NULL
+    size_t *buff_size,          // pointer to size of buffer -- not NULL
+    bool wait,                  // sleep while empty
+    struct timespec *timeout    // for no longer than this, or NULL
+
+)   {
+
+    struct timespec deadline;
+
+    if ( timeout != NULL ) {
+
+        clock_gettime( CLOCK_REALTIME, &deadline );
+        timespecadd( &deadline, timeout, &deadline );
+    }
+
+    guard_q_memory( q );
+
+    if ( wait ) {
+
+        (void) AFA( &q->current->array[ CALL_BLOCKS ], 1 );
+
+        if ( is_call_monitored( q->current->array ) ) {
+
+            signal_call( q );
+        }
+    }
+
+    sq_item_s item = { 0 };
+    bool expired = false;
+    sh_status_e status = take_token( &q->current->array[ DEQ_SEM ] );
+
+    while ( status != SH_ERR_STATE ) {
+
+        item = deq( q, buffer, buff_size );
+
+        if ( item.status == SH_OK ) {
+
+            item.status = enq_release_gate( q );
+            break;
+        }
+
+        if ( item.status == SH_ERR_EXIST ) {    // expired and discarded
+
+            enq_release_gate( q );
+            status = take_token( &q->current->array[ DEQ_SEM ] );
+            continue;
+        }
+
+        if ( item.status != SH_ERR_EMPTY || expired ) {
+
+            break;
+        }
+
+        if ( !wait ) {
+
+            if ( is_call_monitored( q->current->array ) ) {
+
+                signal_call( q );
+            }
+
+            break;
+        }
+
+        if ( ALOAD( &q->current->array[ PRODS ] ) != 0 ) {
+
+            deq_release_gate( q );  // release the next one too
+            break;
+        }
+
+        status = sleep_on( &q->current->array[ DEQ_SEM ],
+                           timeout ? &deadline : NULL );
+        expired = ( status == SH_ERR_EMPTY );   // one last look
+    }
+
+    if ( status == SH_ERR_STATE ) {
+
+        item = (sq_item_s) { .status = SH_ERR_STATE };
+    }
+
+    if ( wait ) {
+
+        (void) AFA( &q->current->array[ CALL_UNBLOCKS ], 1 );
+    }
+
+    unguard_q_memory( q );
+    return item;
 }
 
 
@@ -2208,39 +2586,7 @@ extern sh_status_e shr_q_add(
         return SH_ERR_STATE;
     }
 
-    guard_q_memory( q );
-
-    sh_status_e status = enq_gate_try( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    long prev_count = 0;
-    status = enq( q, value, length, SH_OBJ_T, &prev_count );
-
-    if ( status ) {
-
-        enq_release_gate( q );
-        unguard_q_memory( q );
-        return status;
-    }
-
-    status = deq_release_gate( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    signal_arrival( q, prev_count );
-
-
-    check_for_level_event( q );
-
-    unguard_q_memory( q );
-    return status;
+    return add_item( q, value, length, NULL, 0, SH_OBJ_T, false, NULL );
 }
 
 
@@ -2275,38 +2621,7 @@ extern sh_status_e shr_q_add_wait(
         return SH_ERR_STATE;
     }
 
-    guard_q_memory( q );
-
-    sh_status_e status = enq_gate_blk( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    long prev_count = 0;
-    status = enq( q, value, length, SH_OBJ_T, &prev_count );
-
-    if ( status != SH_OK ) {
-
-        enq_release_gate( q );
-        unguard_q_memory( q );
-        return status;
-    }
-
-    status = deq_release_gate( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    signal_arrival( q, prev_count );
-
-    check_for_level_event( q );
-
-    unguard_q_memory( q );
-    return status;
+    return add_item( q, value, length, NULL, 0, SH_OBJ_T, true, NULL );
 }
 
 
@@ -2344,37 +2659,7 @@ extern sh_status_e shr_q_add_timedwait(
         return SH_ERR_STATE;
     }
 
-    guard_q_memory( q );
-
-    sh_status_e status = enq_gate_tm( q, timeout );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    long prev_count = 0;
-    status = enq( q, value, length, SH_OBJ_T, &prev_count );
-    if ( status ) {
-
-        enq_release_gate( q );
-        unguard_q_memory( q );
-        return status;
-    }
-
-    status = deq_release_gate( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    signal_arrival( q, prev_count );
-
-    check_for_level_event( q );
-
-    unguard_q_memory( q );
-    return status;
+    return add_item( q, value, length, NULL, 0, SH_OBJ_T, true, timeout );
 }
 
 
@@ -2410,46 +2695,7 @@ extern sh_status_e shr_q_addv(
         return SH_ERR_STATE;
     }
 
-    guard_q_memory( q );
-
-    sh_status_e status = enq_gate_try( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    long prev_count = 0;
-    if ( vcnt == 1 ) {
-
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
-
-    } else {
-
-        status = enqv( q, vector, vcnt, repr, &prev_count );
-
-    }
-
-    if ( status ) {
-
-        enq_release_gate( q );
-        unguard_q_memory( q );
-        return status;
-    }
-
-    status = deq_release_gate( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    signal_arrival( q, prev_count );
-
-    check_for_level_event( q );
-
-    unguard_q_memory( q );
-    return status;
+    return add_item( q, NULL, 0, vector, vcnt, repr, false, NULL );
 }
 
 
@@ -2484,46 +2730,7 @@ extern sh_status_e shr_q_addv_wait(
         return SH_ERR_STATE;
     }
 
-    guard_q_memory( q );
-
-    sh_status_e status = enq_gate_blk( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    long prev_count = 0;
-    if ( vcnt == 1 ) {
-
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
-
-    } else {
-
-        status = enqv( q, vector, vcnt, repr, &prev_count );
-
-    }
-
-    if ( status ) {
-
-        enq_release_gate( q );
-        unguard_q_memory( q );
-        return status;
-    }
-
-    status = deq_release_gate( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    signal_arrival( q, prev_count );
-
-    check_for_level_event( q );
-
-    unguard_q_memory( q );
-    return status;
+    return add_item( q, NULL, 0, vector, vcnt, repr, true, NULL );
 }
 
 
@@ -2563,46 +2770,7 @@ extern sh_status_e shr_q_addv_timedwait(
         return SH_ERR_STATE;
     }
 
-    guard_q_memory( q );
-
-    sh_status_e status = enq_gate_tm( q, timeout );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    long prev_count = 0;
-    if ( vcnt == 1 ) {
-
-        status = enq( q, vector[ 0 ].base, vector[ 0 ].len, vector[ 0 ].type, &prev_count );
-
-    } else {
-
-        status = enqv( q, vector, vcnt, repr, &prev_count );
-
-    }
-
-    if ( status != SH_OK ) {
-
-        enq_release_gate( q );
-        unguard_q_memory( q );
-        return status;
-    }
-
-    status = deq_release_gate( q );
-    if ( status ) {
-
-        unguard_q_memory( q );
-        return status;
-    }
-
-    signal_arrival( q, prev_count );
-
-    check_for_level_event( q );
-
-    unguard_q_memory( q );
-    return status;
+    return add_item( q, NULL, 0, vector, vcnt, repr, true, timeout );
 }
 
 
@@ -2652,38 +2820,7 @@ extern sq_item_s shr_q_remove(
         return (sq_item_s) { .status = SH_ERR_STATE };
     }
 
-    sq_item_s item = { 0 };
-
-    guard_q_memory( q );
-
-    while ( true ) {
-
-        item.status = deq_gate_try( q );
-        if ( item.status ) {
-
-            break;
-        }
-
-        item = deq( q, buffer, buff_size );
-        if ( item.status != SH_ERR_EXIST ) {
-
-            if ( item.status ) {
-
-                deq_release_gate( q );
-
-            } else {
-
-                item.status = enq_release_gate( q );
-            }
-
-            break;
-        }
-
-        enq_release_gate( q );
-    }
-
-    unguard_q_memory( q );
-    return item;
+    return remove_item( q, buffer, buff_size, false, NULL );
 }
 
 
@@ -2734,38 +2871,7 @@ extern sq_item_s shr_q_remove_wait(
         return (sq_item_s) { .status = SH_ERR_STATE };
     }
 
-    sq_item_s item = { 0 };
-
-    guard_q_memory( q );
-
-    while ( true ) {
-
-        item.status = deq_gate_blk( q );
-        if ( item.status ) {
-
-            break;
-        }
-
-        item = deq( q, buffer, buff_size );
-        if ( item.status != SH_ERR_EXIST ) {
-
-            if ( item.status ) {
-
-                deq_release_gate( q );
-
-            } else {
-
-                item.status = enq_release_gate( q );
-            }
-
-            break;
-        }
-
-        enq_release_gate( q );
-    }
-
-    unguard_q_memory( q );
-    return item;
+    return remove_item( q, buffer, buff_size, true, NULL );
 }
 
 
@@ -2819,38 +2925,7 @@ extern sq_item_s shr_q_remove_timedwait(
         return (sq_item_s) { .status = SH_ERR_STATE };
     }
 
-    sq_item_s item = { 0 };
-
-    guard_q_memory( q );
-
-    while ( true ) {
-
-        item.status = deq_gate_tm( q, timeout );
-        if ( item.status ) {
-
-            break;
-        }
-
-        item = deq( q, buffer, buff_size );
-        if ( item.status != SH_ERR_EXIST ) {
-
-            if ( item.status ) {
-
-                deq_release_gate( q );
-
-            } else {
-
-                item.status = enq_release_gate( q );
-            }
-
-            break;
-        }
-
-        enq_release_gate( q );
-    }
-
-    unguard_q_memory( q );
-    return item;
+    return remove_item( q, buffer, buff_size, true, timeout );
 }
 
 
@@ -2872,34 +2947,8 @@ extern sq_event_e shr_q_event(
 
     guard_q_memory( q );
 
-    extent_s *extent = q->current;
-    long *array = extent->array;
-    sq_event_e event = SQ_EVNT_NONE;
-
-    if ( sem_trywait( (sem_t*) &array[ EVNT_SEM ] ) < 0 ) {
-
-        unguard_q_memory( q );
-        return event;
-    }
-
-    long gen = array[ EVENT_HD_CNT ];
-    long head = array[ EVENT_HEAD ];
-
-    while ( head != array[ EVENT_TAIL ] ) {
-
-        event = next_event( q, head );
-
-        if ( remove_front( (shr_base_s*) q, head, gen, EVENT_HEAD, EVENT_TAIL ) != 0 ) {
-
-            // free queue node
-            add_end( (shr_base_s*) q, head, FREE_TAIL );
-            break;
-        }
-
-        gen = array[ EVENT_HD_CNT ];
-        head = array[ EVENT_HEAD ];
-        event = SQ_EVNT_NONE;
-    }
+    (void) take_token( &q->current->array[ EVNT_SEM ] );
+    sq_event_e event = take_event( q );
 
     release_prev_extents( (shr_base_s*) q );
 
@@ -2925,43 +2974,27 @@ extern sq_event_e shr_q_event_timedwait(
         return SQ_EVNT_NONE;
     }
 
+    struct timespec deadline;
+    clock_gettime( CLOCK_REALTIME, &deadline );
+    timespecadd( &deadline, timeout, &deadline );
+
     guard_q_memory( q );
 
-    extent_s *extent = q->current;
-    long *array = extent->array;
+    sh_status_e status = take_token( &q->current->array[ EVNT_SEM ] );
     sq_event_e event = SQ_EVNT_NONE;
+    bool expired = false;
 
-    struct timespec ts;
-    clock_gettime( CLOCK_REALTIME, &ts );
-    timespecadd( &ts, timeout, &ts );
+    while ( status != SH_ERR_STATE ) {
 
-    while ( sem_timedwait( (sem_t*) &array[ EVNT_SEM ], &ts ) < 0 ) {
+        event = take_event( q );
 
-        if ( errno == ETIMEDOUT || errno == EINVAL ) {
+        if ( event != SQ_EVNT_NONE || expired ) {
 
-            unguard_q_memory( q );
-            return event;
-        }
-    }
-
-    long gen = array[ EVENT_HD_CNT ];
-    long head = array[ EVENT_HEAD ];
-
-    while ( head != array[ EVENT_TAIL ] ) {
-
-        event = next_event( q, head );
-
-        if ( remove_front( (shr_base_s*) q, head, gen, EVENT_HEAD, EVENT_TAIL )
-             != 0 ) {
-
-            // free queue node
-            add_end( (shr_base_s*) q, head, FREE_TAIL );
             break;
         }
 
-        gen = array[ EVENT_HD_CNT ];
-        head = array[ EVENT_HEAD ];
-        event = SQ_EVNT_NONE;
+        status = sleep_on( &q->current->array[ EVNT_SEM ], &deadline );
+        expired = ( status == SH_ERR_EMPTY );   // one last look
     }
 
     release_prev_extents( (shr_base_s*) q );
@@ -3059,7 +3092,7 @@ extern long shr_q_count(
     guard_q_memory( q );
 
     long result = -1;
-    result = q->current->array[ COUNT ];
+    result = queue_depth( q );
 
     unguard_q_memory( q );
     return result;
@@ -3200,29 +3233,38 @@ extern sh_status_e shr_q_clean(
 
     sh_status_e status;
     struct timespec curr_time;
+    bool token = false;
 
     guard_q_memory( q );
 
     while( true ) {
 
-        status = deq_gate_try( q );
+        status = take_token( &q->current->array[ DEQ_SEM ] );
 
-        if ( status ) {
-
-            if ( status == SH_ERR_EMPTY ) {
-
-                status = SH_OK;
-            }
+        if ( status == SH_ERR_STATE ) {
 
             unguard_q_memory( q );
             return status;
         }
 
+        token = ( status == SH_OK );
         long *array = q->current->array;
         long gen = array[ HEAD_CNT ];
         long head = array[ HEAD ];
+        ORDER_READS();      // as in fifo_remove: there may have been no token
+                            // to order these reads
 
         if ( head == array[ TAIL ] ) {
+
+            if ( help_tail( q, TAIL ) ) {
+
+                if ( token ) {
+
+                    deq_release_gate( q );
+                }
+
+                continue;
+            }
 
             break;
         }
@@ -3255,8 +3297,6 @@ extern sh_status_e shr_q_clean(
             break;
         }
 
-        (void) AFS( &array[ COUNT ], 1 );
-
         // free queue node
         add_end( (shr_base_s*) q, head, FREE_TAIL );
         free_data_slots( (shr_base_s*) q, data_slot );
@@ -3269,7 +3309,7 @@ extern sh_status_e shr_q_clean(
         }
     }
 
-    status = deq_release_gate( q );
+    status = token ? deq_release_gate( q ) : SH_OK;
     unguard_q_memory( q );
     return status;
 }
@@ -3303,7 +3343,7 @@ extern sh_status_e shr_q_last_empty(
 
     long *array = q->current->array;
 
-    if ( array[ COUNT ] == 0 ) {
+    if ( queue_depth( q ) == 0 ) {
 
         unguard_q_memory( q );
         return SH_ERR_EMPTY;
@@ -3638,6 +3678,8 @@ extern sh_status_e shr_q_prod(
     guard_q_memory( q );
 
     long *array = q->current->array;
+
+    (void) AFA( &array[ PRODS ], 1 );
 
     while ( sem_post( (sem_t*) &array[ DEQ_SEM ] ) < 0 ) {
 

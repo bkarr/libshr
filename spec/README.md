@@ -455,6 +455,82 @@ The adaptive LIFO stack's path in the C reads `STACK_HD_CNT` and
 `STACK_HEAD` the same way and is not modelled separately.  The time and id
 are one word here; the C reads three, all validated by the same re-read.
 
+## A process killed inside a queue call
+
+`queue_crash.qnt` lets a process die between any two steps of an add or a
+remove.  With `FIXED = false` it is the protocol of 0.20.1, in which `COUNT`,
+`DEQ_SEM` and `ENQ_SEM` were each changed in a step of their own and had to
+agree with the list; with `FIXED = true` it is the one in `src/shared_q.c` now
+(rules C1-C5 at the top of the file): sequence numbers in the nodes give the
+depth, the list alone says whether there is an item, and the semaphores only
+wake sleepers.  Nodes are reused at once.  The timer (C5) is enabled only after a
+crash, so a wake-up lost without one shows as a stranded item.
+
+`safety`: no item is removed twice, none is left while a consumer lives,
+`shr_q_count` is the depth at every moment, the limit is kept, no producer
+sleeps by a queue with room, and "empty" is only reported when it is true.
+
+```bash
+quint verify queue_crash.qnt --main new_writer_dies --backend tlc --invariant safety
+```
+
+| module                 | what                                     | states | result |
+|------------------------|------------------------------------------|--------|--------|
+| `old_nocrash`          | 0.20.1, nobody dies (`oldSafety`)        | 2.5k   | passes |
+| `old_writer_dies`      | 0.20.1                                   |        | fails: `noStrand`, `countRight` |
+| `old_reader_dies`      | 0.20.1                                   |        | fails: `noStrand`, `countRight` |
+| `old_room`             | 0.20.1, one place                        |        | fails: `noLostRoom` |
+| `new_nocrash`          | 2 producers, 2 consumers                 | 3.2M   | passes |
+| `new_nocrash_reuse`    | 2 producers x 2, nodes reused            | 15.1M  | passes |
+| `new_nocrash_2readers` | 1 producer x 3, 2 consumers, nodes reused | 3.7M  | passes |
+| `new_writer_dies`      | 2 producers x 2                          | 25.1M  | passes |
+| `new_reader_dies`      | 1 producer x 3, 2 consumers              | 5.5M   | passes |
+| `new_both_die`         | one of each may die                      | 6.5M   | passes |
+| `new_no_help`          | without moving `TAIL` on (C3)            |        | fails: `noFalseEmpty` |
+| `new_no_recheck`       | without re-reading `HEAD_CNT` (C3)       |        | fails: `noFalseEmpty` |
+| `new_token_late`       | token taken after the list operation (C4) |       | fails: `noLostRoom`, with no crash |
+| `new_no_timer`         | without C5                               |        | fails: `noStrand` |
+
+`new_token_late` was the first version of the fix; the model found the lost
+wake-up.  Not modelled: the adaptive LIFO stack and the event queue, which
+follow the same rules.  `shrq_harness/shrq_killtest` kills a real process after
+every instruction of a call, in those modes too.
+
+### Under weak memory
+
+`queue_crash_wm.qnt` is the new protocol with each load a step of its own and
+the view-based ARM memory of `queue_reuse_wm.qnt`: an `ALOAD` or
+`ORDER_READS()` is ordered, a plain load may return an old value.  Nodes are
+reused at once, and `shr_q_count` runs as a process of its own.
+
+`safety`: no bad node or number, no add past the limit, each remove takes the
+first item, every count is the depth at some moment during the call, nothing is
+left while a consumer lives, and no producer sleeps by a queue with room.  The
+witnesses `neverStale` (`qcw_s_reuse`, `qcw_s_writer_dies`, `qcw_s_count`) and
+`neverReused` (`qcw_s_reuse`, `qcw_reuse`) are violated, so old values are read
+and nodes are reused.
+
+```bash
+quint verify queue_crash_wm.qnt --main qcw_s_writer_dies --backend tlc --invariant safety
+```
+
+| module              | what                                         | states | result |
+|---------------------|----------------------------------------------|--------|--------|
+| `qcw_s_writer_dies` | 1 producer x 2, may die; 1 consumer          | 134k   | passes |
+| `qcw_s_reader_dies` | 1 producer, 2 consumers, one may die         | 735k   | passes |
+| `qcw_s_1p2c`        | 1 producer, 2 consumers                      | 712k   | passes |
+| `qcw_s_reuse`       | 1 producer x 3, 1 consumer, room for one     | 3.1M   | passes |
+| `qcw_s_count`       | an add, a remove and a count                 | 72k    | passes |
+| `qcw_s_count_dies`  | the same, the producer may die               | 91k    | passes |
+| `qcw_count`         | 1 producer x 2, 1 consumer, a count          | >5.9M  | no violation; stopped at depth 47, 1.0M queued |
+| `qcw_writer_dies`   | 2 producers, one may die; 1 consumer         | >10.0M  | no violation; stopped at depth 47, 1.0M queued |
+| `qcw_plain_count`   | plain loads for the `ALOAD`s and fences      |        | fails: a count that never was |
+| `qcw_no_validate`   | `queue_depth` without its second reads       |        | fails: a count that never was |
+
+So two producers are not checked to the end under weak memory.
+Of the larger configurations, `qcw_reuse`, `qcw_2p1c` and `qcw_reader_dies`
+have only been simulated, and `qcw_1p2c` and `qcw_count_dies` have no result.
+
 ## Shared map (proposed protocol)
 
 `shared_map.qnt` is a design model, written before the code: it describes
@@ -1527,6 +1603,6 @@ sequentially consistent and cannot show it.
 - reuse of a freed `extent_s` address by `malloc` (extent ids are unique)
 - events, signals, timestamps, CoDel / expiry discard, vectors
 - weak memory ordering, except in `weak_mem.qnt`, `shared_map_wm.qnt`,
-  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
+  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt`, `queue_crash_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
   `extent.qnt` and the others are sequentially consistent
 - liveness (lock-freedom), except in the skiplist models (`progress`); elsewhere only safety invariants are checked

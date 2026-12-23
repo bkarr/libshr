@@ -103,6 +103,11 @@ processors with weaker memory ordering than x86
 - Shared memory now grows by at least an eighth of its size at a time instead
 of a few pages, which roughly doubled the harness rates below and removed a
 steep slowdown in objects that grow to tens of megabytes
+- A process killed in the middle of a call no longer leaves an item that no
+remove can reach, a wrong count, or lost room, any of which could in time block
+the queue for good. **This changes the memory layout of queues (version 4)**:
+queues made by an earlier version are refused and must be created again, and
+every program that uses a queue must be rebuilt
 - Formal models of the queue, the memory allocator and memory growth, checked
 with a model checker (see `spec/README.md`)
 
@@ -144,6 +149,14 @@ the same way. Threads with their own handles do not hold back each other's.
 - The signals of `shr_q_listen`, `shr_q_monitor` and `shr_q_call` are sent to
 the process, and the system delivers each one to any thread that does not
 block it.
+
+#### Known limits of shared_q
+- If a process is killed in the middle of a call, an item it had already taken
+is lost with it, as is the memory of at most one item, and an event it was about
+to report may not be; the queue keeps working, with its count, order and room
+intact. A call waiting on the queue may then take up to a second to notice
+- In adaptive LIFO mode, adds made at the same moment can pass the maximum
+depth by the number of processes or threads adding
 
 #### Known limits of shared_map
 - No zero copy access to values

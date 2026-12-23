@@ -51,6 +51,7 @@ while [ $i -le "$ROUNDS" ]; do
     run $q $qbig 530000
     run $q -1 $qbig 530000
     run $q -p $qpeek 200000
+    run ${q%_harness}_killtest
     run $m 8 2000 200000
     run $m 8 20000 200000 4194304
     run $m -f 8 20000 200000 4194304

@@ -46,6 +46,7 @@ The build system creates:
 - `lib/libshr.so` - shared library
 - `sharedq/sharedq` - command-line queue management utility
 - `shrq_harness/shrq_harness` - multi-threaded performance/stress test harness for the queue
+- `shrq_harness/shrq_killtest` - kills processes in the middle of queue calls and checks what they leave
 - `sharedmap/sharedmap` - command-line map utility (create, with `-f` for fail-when-full; destroy, list, add, put, get, remove, update, delete, attr, select, load, dump, whose output `load` reads back, and watch, which prints changes as they happen)
 - `shrmap_harness/shrmap_harness` - multi-threaded stress test harness for the map
 - `sharedsl/sharedsl` - command-line skiplist utility (create, with an optional limit and `low`, `high` or `fail`; destroy, list, add, put, get, remove, next, pop, load, and dump in key order over an optional range, whose output `load` reads back)
@@ -82,6 +83,12 @@ cd shrq_harness
 `<ncpus>` may not exceed the CPUs online, and the total thread count must be even. The harness validates correct ordering by summing integer values, prints `FAILED` and exits non-zero if the sums differ, and reports throughput. With `-1` every thread uses the creating handle instead of opening its own. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
 
 ```bash
+cd shrq_harness
+./shrq_killtest [<random kills>]          # default 10000
+```
+Kills a process after every single instruction of an add, a remove (both also in LIFO mode) and an add that raises an event, by single-stepping it with `ptrace`, and checks the queue each time; then kills adding and removing processes at random, most of them asleep, and checks that items keep moving, none is delivered twice, no more are missing than readers were killed, and the queue ends empty with all its room. Prints `PASSED` or `FAILED`. It fails in every part against 0.20.1. Where atomics are load/store-exclusive loops a call cannot be stepped, and that part is reported as left out.
+
+```bash
 cd shrmap_harness
 ./shrmap_harness <threads> <keys> <iterations_per_thread> [<max_size>]
 
@@ -107,7 +114,7 @@ cd shrsl_harness
 The same checks as the map harness, plus a walk in order with `shr_sl_next` that must agree with the gets and the count and return keys in increasing order. Keys are `key-%08ld`, so most share their 8 byte prefix and every comparison reads the pair (K1). A put counts as an insert when it returns no old value. With a limit, `SH_ERR_LIMIT` (admission, E3) is counted as refused, not a failure. With one rule removed at a time (scratch copies, not kept), it fails or hangs for V2, V3, S3's link re-read, S7, S1, S6 and K2; it does not catch S3's token re-read, K1 or S5, whose windows are a few instructions wide.
 
 ### Continuous Integration
-`.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above `ROUNDS` times (the queue harness with `<ncpus>` capped at `nproc` and more threads per CPU, the same total) (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
+`.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above and `shrq_killtest` `ROUNDS` times (the queue harness with `<ncpus>` capped at `nproc` and more threads per CPU, the same total) (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
 
 ## Architecture
 
@@ -194,7 +201,14 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 **Memory Model**:
 - Lock-free operations use CAS (Compare-And-Swap) and DWCAS (Double-Word CAS)
 - ABA problem prevention via generation counters in DWCAS operations
-- Separate head/tail pointers spread across cache lines (version 3 layout)
+- Separate head/tail pointers spread across cache lines
+- Queue layout version 4 (`QVERSION`): item nodes carry sequence numbers and the header's `COUNT` is not used by queues
+
+**Queue: killed processes** (rules C1-C5 in `spec/queue_crash.qnt`, repeated above `help_tail` in `shared_q.c`; under ARM weak memory `spec/queue_crash_wm.qnt`):
+- Only the list says what is on the queue: depth is the last node's sequence number less `HEAD_CNT` (`queue_depth`), so never add a counter that is changed in a step of its own
+- The semaphores only wake sleepers. A call takes a token, if there is one, *before* it looks at the list and looks whether it got one or not; taking it after a success loses wake-ups (`new_token_late`)
+- `TAIL` may be left one node behind: anything that compares `HEAD` with `TAIL` must call `help_tail` before it says "empty", and re-read `HEAD_CNT`
+- Every sleep goes through `sleep_on`, which wakes each `RECHECK_SEC` to look again
 
 **Atomic Primitives** (defined in `src/shared_int.h`):
 - `CAS(mem, old, new)` - compare-and-swap
@@ -258,13 +272,14 @@ The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is corr
 
 ## Formal Models
 
-`spec/` holds Quint models, described in `spec/README.md` with their results: the queue (`shared_q.qnt`), the queue under ARM weak memory (`weak_mem.qnt`, with node reuse through the free list and the LIFO stack `queue_reuse_wm.qnt`, and reading the head item's time and id while removes reuse its data slot `queue_head_wm.qnt`), the bucket allocator (`data_alloc.qnt`), extent growth (`extent.qnt`, and under ARM weak memory `extent_wm.qnt`), the map protocol including growth and eviction (`shared_map.qnt`), the map under ARM weak memory (`shared_map_wm.qnt`, its deferred release of retired indexes in `map_defer_wm.qnt`, and change notification with the token mark in `map_notify_wm.qnt`), the splitting allocator (`split_alloc.qnt`, and under ARM weak memory `split_alloc_wm.qnt`) and the lock-free skiplist implemented in `src/shared_skiplist.c` (`shared_skiplist.qnt`, its configurations, rule-removed variants, eviction, range scans and node-pool free lists in `shared_skiplist_configs.qnt`, `shared_skiplist_configs2.qnt`, `shared_skiplist_variants.qnt`, `shared_skiplist_evict.qnt`, `shared_skiplist_scan.qnt` and `shared_skiplist_pool.qnt`, and under ARM weak memory `shared_skiplist_wm.qnt`, with its configurations in `shared_skiplist_wm_configs.qnt`, variants in `shared_skiplist_wm_variants.qnt` and `shared_skiplist_wm_put_variants.qnt`, and eviction and scans in `shared_skiplist_wm_evict.qnt`, `shared_skiplist_wm_evict_variants.qnt` and `shared_skiplist_wm_scan_variants.qnt`, crashes in `shared_skiplist_wm_crash.qnt` and node pools in `shared_skiplist_wm_pool.qnt`). Run with `quint run` (random simulation) or `quint verify --backend tlc` (exhaustive, with `--invariant safety`, or `--temporal progress` for lock-freedom in the skiplist models; only one at a time, they share a port). A TLC run that prints no state count checked nothing: Quint's translation fails silently once a file holds too many instances of a large model.
+`spec/` holds Quint models, described in `spec/README.md` with their results: the queue (`shared_q.qnt`), the queue under ARM weak memory (`weak_mem.qnt`, with node reuse through the free list and the LIFO stack `queue_reuse_wm.qnt`, and reading the head item's time and id while removes reuse its data slot `queue_head_wm.qnt`, and a process killed inside a call `queue_crash.qnt`, under ARM weak memory `queue_crash_wm.qnt`), the bucket allocator (`data_alloc.qnt`), extent growth (`extent.qnt`, and under ARM weak memory `extent_wm.qnt`), the map protocol including growth and eviction (`shared_map.qnt`), the map under ARM weak memory (`shared_map_wm.qnt`, its deferred release of retired indexes in `map_defer_wm.qnt`, and change notification with the token mark in `map_notify_wm.qnt`), the splitting allocator (`split_alloc.qnt`, and under ARM weak memory `split_alloc_wm.qnt`) and the lock-free skiplist implemented in `src/shared_skiplist.c` (`shared_skiplist.qnt`, its configurations, rule-removed variants, eviction, range scans and node-pool free lists in `shared_skiplist_configs.qnt`, `shared_skiplist_configs2.qnt`, `shared_skiplist_variants.qnt`, `shared_skiplist_evict.qnt`, `shared_skiplist_scan.qnt` and `shared_skiplist_pool.qnt`, and under ARM weak memory `shared_skiplist_wm.qnt`, with its configurations in `shared_skiplist_wm_configs.qnt`, variants in `shared_skiplist_wm_variants.qnt` and `shared_skiplist_wm_put_variants.qnt`, and eviction and scans in `shared_skiplist_wm_evict.qnt`, `shared_skiplist_wm_evict_variants.qnt` and `shared_skiplist_wm_scan_variants.qnt`, crashes in `shared_skiplist_wm_crash.qnt` and node pools in `shared_skiplist_wm_pool.qnt`). Run with `quint run` (random simulation) or `quint verify --backend tlc` (exhaustive, with `--invariant safety`, or `--temporal progress` for lock-freedom in the skiplist models; only one at a time, they share a port). A TLC run that prints no state count checked nothing: Quint's translation fails silently once a file holds too many instances of a large model.
 
 ## Code Modification Guidelines
 
 - **Atomic operations:** All atomic primitives are centralized in `src/shared_int.h` via macros (CAS, DWCAS, AFA, AFS). Changes to memory ordering semantics should be made there.
 - **Memory layout versions:** The queue header uses a VERSION field. Structural changes to shared memory layout require version increment and migration logic.
 - **Lock-free invariants:** Modifications to queue operations must maintain lock-free progress guarantees and ABA counter semantics.
+- **Queue protocol changes:** the same for `spec/queue_crash.qnt` and `spec/queue_crash_wm.qnt`, and run `shrq_killtest`.
 - **Map protocol changes:** Change the model in `spec/shared_map.qnt` first and check it, including the rule-removed variants, before changing `shared_map.c`. The model only sees the interleavings its configurations allow (the key-mismatch rule R4b was missed until a configuration reused a freed pair for another key), so add a configuration for any new interleaving the code depends on.
 - **Skiplist protocol changes:** the same, in `spec/shared_skiplist.qnt` and `spec/shared_skiplist_wm.qnt` and their configuration and variant files. Bump `SLVERSION` on any change to the header, node or pair layout. The model's read sites `link`, `node`, `valid`, `vword`, `copy` and `pkey` must stay ordered loads; the two full fences and the high-word-first release stores on reuse are required under ARM.
 - **Map reads:** Any new read of shared map state must be an `ALOAD`, and anything read from a pair must be confirmed by re-reading the entry word before it is used as a length, returned, or treated as "not this key".

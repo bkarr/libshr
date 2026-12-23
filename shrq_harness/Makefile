@@ -4,6 +4,7 @@ SHELL = /bin/sh
 
 CC = gcc
 EXE = shrq_harness
+KILL = shrq_killtest
 LIB = -L../lib -l:libshr.a -lrt -lpthread -latomic
 
 # Architecture detection
@@ -11,19 +12,19 @@ UNAME_M := $(shell uname -m)
 
 all: all64
 
-rh7: CFLAGS = -I../include -g3 -O0 -std=gnu99 -Wall -o $(EXE)
-rh7: main
+rh7: CFLAGS = -I../include -g3 -O0 -std=gnu99 -Wall
+rh7: main killtest
 
-all64: CFLAGS = -I../include -static -g3 -O0 -std=gnu11 -pedantic -Wall -o $(EXE)
-all64: main
+all64: CFLAGS = -I../include -static -g3 -O0 -std=gnu11 -pedantic -Wall
+all64: main killtest
 
+main: main.c
+	@$(CC) $< $(CFLAGS) -o $(EXE) $(LIB)
 
-%: %.c
-	@$(CC) $< $(CFLAGS) $(LIB)
+killtest: killtest.c
+	@$(CC) $< $(CFLAGS) -o $(KILL) $(LIB)
 
 clean:
-	@if test -f $(EXE); then \
-		rm ./$(EXE); \
-	fi
+	@rm -f $(EXE) $(KILL)
 
-.PHONY: all all64 clean
+.PHONY: all all64 rh7 main killtest clean
