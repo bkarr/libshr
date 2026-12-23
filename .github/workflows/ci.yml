@@ -3,6 +3,8 @@ on:
   push: { branches: [master] }
   pull_request:
   workflow_dispatch:
+  # The release workflow runs the same jobs on the tagged commit.
+  workflow_call:
 
 jobs:
   # Build, unit tests and the stress harnesses on native runners of both
@@ -23,6 +25,9 @@ jobs:
       - run: make examples
       - name: Stress harnesses
         run: sh ci/stress.sh
+      # As the release workflow makes it, so that broken packaging fails here.
+      - name: Release archive
+        run: sh ci/dist.sh
 
   # The Graviton builds, on the ARM runner. Each builds, passes the unit tests
   # and runs the harnesses, except graviton5: its -march=armv9.2-a may use
@@ -68,9 +73,10 @@ jobs:
         run: |
           docker run --rm --shm-size=1g -v "$PWD":/w -w /w alpine:3.21 sh -c '
             set -e
-            apk add --no-cache bash gcc make musl-dev linux-headers
+            apk add --no-cache bash gcc make musl-dev linux-headers tar
             uname -m && gcc --version | head -1
             make all
             make check
             sh ci/stress.sh
+            sh ci/dist.sh
           '

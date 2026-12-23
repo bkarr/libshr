@@ -1,6 +1,6 @@
 # libshr
 
-Version: 0.20.1
+Version: 0.21.0
 
 Library of data structures that exist in POSIX shared memory to be used
 for interprocess communications.
@@ -299,6 +299,10 @@ been evicted first, which is not a failure.
 
 ## Install
     ~/libshr $ sudo make install
+
+Or take an archive from the [releases](https://github.com/bkarr/libshr/releases):
+the headers, both libraries and the utilities, for x86_64 or aarch64, and for
+glibc 2.35 or later (`gnu`) or musl.  See `docs/RELEASING.md`.
 
 ## Command line interface
 

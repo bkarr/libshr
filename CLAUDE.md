@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.20.1 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
+Version: 0.21.0 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
 License: MIT
 
 The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
@@ -115,6 +115,9 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 
 ### Continuous Integration
 `.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above and `shrq_killtest` `ROUNDS` times (the queue harness with `<ncpus>` capped at `nproc` and more threads per CPU, the same total) (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
+
+### Releases
+`.github/workflows/release.yml`, described in `docs/RELEASING.md`: a pushed tag `v<version>` runs all of `ci.yml`, builds the archives and publishes a GitHub release. Its steps are scripts that also run locally: `ci/release-check.sh <tag>` (the tag, `VERSION`, README.md, this file and `CHANGELOG.md` agree), `ci/release-notes.sh <version>` (that version's section of `CHANGELOG.md`, the release text) and `ci/dist.sh` (builds, packs `dist/libshr-<version>-<arch>-linux-<gnu|musl>.tar.gz`, and tries the unpacked archive; also run by `ci.yml`). Record changes that users see under `## Unreleased` in `CHANGELOG.md`.
 
 ## Architecture
 

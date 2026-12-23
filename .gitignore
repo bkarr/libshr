@@ -67,3 +67,6 @@ cppsplitter
 *.zip
 .vscode/*
 spec/_apalache-out/
+
+# Release archives (ci/dist.sh)
+/dist/
