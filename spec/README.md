@@ -555,6 +555,54 @@ quint verify queue_signal.qnt --main sig_now --backend tlc --invariant safety
 
 List operations are atomic here, and N3 is a switch, not a memory model.
 
+### The same under weak memory (ARM)
+
+`queue_signal_wm.qnt` has each load of the look before (`HEAD_CNT` in
+`fifo_add`, `list_depth` in `lifo_add`) and of the listener's
+`confirmed_empty` as a step of its own, and each full fence as a switch. The
+question is a store buffer race: an add links its item and then reads
+`HEAD_CNT`; the listener has raised `HEAD_CNT` and then reads the links. If
+both can read the old value, the add keeps quiet and the listener sleeps.
+
+```bash
+quint verify queue_signal_wm.qnt --main sigw_2p --backend tlc --invariant safety
+```
+
+| module                 | what                                                  | states | result |
+|------------------------|-------------------------------------------------------|--------|--------|
+| `sigw_1p`              | 1 producer x 3                                        | 176k   | passes |
+| `sigw_2p`              | two adds at once                                      | 119k   | passes |
+| `sigw_push`            | 1 producer x 2, pushing on the stack                  | 7k     | passes |
+| `sigw_2push`           | two pushes at once                                    | 40k    | passes |
+| `sigw_mixed`           | an add to the item queue and a push at once           | 602k   | passes |
+| `sigw_other`           | 1 producer x 2; another process also removes          | 132k   | passes |
+| `sigw_other_mixed`     | `sigw_mixed`, and another process also removes        | >1.0M  | no violation; not finished, at depth 26 |
+| `sigw_no_add`          | no fence between the link and `HEAD_CNT`              |        | fails: asleep by an item |
+| `sigw_no_push_depth`   | neither fence of a push                               |        | fails: asleep by an item |
+| `sigw_no_push`         | no fence after the push                               | 727k   | passes |
+| `sigw_no_depth`        | no fence before `list_depth` reads again              | 602k   | passes |
+| `sigw_no_empty`        | `confirmed_empty` without its fences                  | 22k    | passes |
+| `sigw_no_empty_mixed`  | the same, for `sigw_mixed`                            | 702k   | passes |
+| `sigw_plain`           | `confirmed_empty` with fences, its own loads plain    | 16k    | passes |
+| `sigw_plain_mixed`     | the same, for `sigw_mixed`                            | 640k   | passes |
+| `sigw_plain_no_empty1` | the same, also without its first fence                |        | fails: asleep by an item |
+| `sigw_plain_no_empty`  | plain loads and no fences                             |        | fails: asleep by an item |
+
+So the fence after the link in `fifo_add` is needed, and a push needs one of
+its two. The listener is safe twice over: its three fences together are enough,
+and so are its `ALOAD`s, because an ordered load that reads the DWCAS this
+process made itself orders the loads after it behind that DWCAS. The fence that
+0.21.1 added at the start of `confirmed_empty` is therefore a precaution and not a fix.
+
+`neverStale` and `neverExtra` are violated for `sigw_1p`: old values are read,
+and the listener is sometimes woken for nothing.
+
+**Not modelled**, for signals: `SQ_EVNT_NONEMPTY` as an event, that is a
+listener that subscribes again (a change of `FLAGS`) while an add is deciding,
+and the event queue; a process killed between linking its item and sending the
+signal, in which case nobody sends it; and node reuse, which
+`queue_reuse_wm.qnt` and `queue_crash_wm.qnt` have.
+
 ## Shared map (proposed protocol)
 
 `shared_map.qnt` is a design model, written before the code: it describes
@@ -1621,12 +1669,19 @@ sequentially consistent and cannot show it.
 
 ## Not modelled
 
+- creating an object (`create_hidden_object`, `publish_object`): it is formatted
+  under a hidden name by one process, and then `link()` gives it its own, which
+  the system does for one creator only. Checked by test instead:
+  `shrq_killtest` kills the creator of a queue, a map and a skiplist at
+  hundreds of points each. Several creators at once, and an open or a destroy
+  during a create, have no model and no permanent test
 - the models are checked separately, not composed: in `shared_q.qnt`
   an item is just its id, and `shared_q.qnt` and `data_alloc.qnt` assume a
   fixed-size array
 - reuse of a freed `extent_s` address by `malloc` (extent ids are unique)
-- events, signals, timestamps, CoDel / expiry discard, vectors
+- events, signals (except the arrival signal, in `queue_signal.qnt` and
+  `queue_signal_wm.qnt`), timestamps, CoDel / expiry discard, vectors
 - weak memory ordering, except in `weak_mem.qnt`, `shared_map_wm.qnt`,
-  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt`, `queue_crash_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
+  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt`, `queue_crash_wm.qnt`, `queue_signal_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
   `extent.qnt` and the others are sequentially consistent
 - liveness (lock-freedom), except in the skiplist models (`progress`); elsewhere only safety invariants are checked

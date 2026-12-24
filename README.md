@@ -165,6 +165,11 @@ to report may not be; the queue keeps working, with its count, order and room
 intact. A call waiting on the queue may then take up to a second to notice
 - A listener (`shr_q_listen`) is told whenever an empty queue gets an item, but
 can also be told of an item that is gone when it looks
+- If a process is killed after its item is on the queue but before it has sent
+the `shr_q_listen` signal, nobody sends it: the listener is next told when the
+queue has been emptied and gets another item. A listener that must not miss an
+item should also look at the queue now and then. Blocking removes look again
+every second by themselves
 - In adaptive LIFO mode, adds made at the same moment can pass the maximum
 depth by the number of processes or threads adding
 
