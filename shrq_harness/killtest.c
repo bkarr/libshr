@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -336,40 +337,62 @@ static void sweep( pid_t pid ) {
 }
 
 
+/*
+    let a process create the object, kill it after steps instructions
+
+    returns true if it had finished by then
+*/
+static bool create_and_kill( char kind, long steps ) {
+
+    bool ended = false;
+    int status = 0;
+    pid_t pid = fork();
+
+    if ( pid == 0 ) {
+
+        ptrace( PTRACE_TRACEME, 0, NULL, NULL );
+        raise( SIGSTOP );
+        create( kind );
+        raise( SIGUSR1 );
+        _exit( 0 );
+    }
+
+    waitpid( pid, &status, 0 );
+
+    for ( long i = 0; i < steps && !ended; i++ ) {
+
+        ptrace( PTRACE_SINGLESTEP, pid, NULL, NULL );
+        waitpid( pid, &status, 0 );
+        ended = !WIFSTOPPED( status ) || WSTOPSIG( status ) == SIGUSR1;
+    }
+
+    kill( pid, SIGKILL );
+    waitpid( pid, &status, 0 );
+    sweep( pid );
+    return ended;
+}
+
+
 static bool every_create( const char *what, char kind ) {
 
     long bad = 0, first = 0, n = 0;
+    int status = 0;
+    bool steppable = create_and_kill( kind, MAX_STEPS );
+    shm_unlink( name );
+
+    if ( !steppable ) {
+
+        printf( "%-12s cannot be single-stepped here, left out\n", what );
+        return true;
+    }
 
     for ( bool ended = false; !ended; ) {
 
         n += CREATE_STRIDE;
-        pid_t pid = fork();
-
-        if ( pid == 0 ) {
-
-            ptrace( PTRACE_TRACEME, 0, NULL, NULL );
-            raise( SIGSTOP );
-            create( kind );
-            raise( SIGUSR1 );
-            _exit( 0 );
-        }
-
-        int status = 0;
-        waitpid( pid, &status, 0 );
-
-        for ( long i = 0; i < n && !ended; i++ ) {
-
-            ptrace( PTRACE_SINGLESTEP, pid, NULL, NULL );
-            waitpid( pid, &status, 0 );
-            ended = !WIFSTOPPED( status ) || WSTOPSIG( status ) == SIGUSR1;
-        }
-
-        kill( pid, SIGKILL );
-        waitpid( pid, &status, 0 );
-        sweep( pid );
+        ended = create_and_kill( kind, n );
 
         // in a child, as a half made object can crash or hang its user
-        pid = fork();
+        pid_t pid = fork();
 
         if ( pid == 0 ) {
 
@@ -384,12 +407,6 @@ static bool every_create( const char *what, char kind ) {
         if ( ( !WIFEXITED( status ) || WEXITSTATUS( status ) != 0 ) && bad++ == 0 ) {
 
             first = n;
-        }
-
-        if ( n > MAX_STEPS ) {
-
-            printf( "%-12s cannot be single-stepped here, left out\n", what );
-            return true;
         }
     }
 
@@ -439,6 +456,8 @@ static pid_t start_every_step( int i, const char *what, op_e op, bool lifo,
     }
 
     snprintf( name, sizeof(name), "killtest_%d", (int) getpid() );
+
+    prctl( PR_SET_PDEATHSIG, SIGKILL );     // no longer than the test itself
 
     if ( kind ) {
 
