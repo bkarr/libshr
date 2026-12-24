@@ -1949,20 +1949,22 @@ extern sh_status_e shr_sl_create(
         return status;
     }
 
-    status = create_base_object( (shr_base_s**) sl, sizeof(shr_sl_s), name, SHSL,
-                                 sizeof(SHSL) - 1, SLVERSION );
+    status = create_hidden_object( (shr_base_s**) sl, sizeof(shr_sl_s), name, SLVERSION );
     if ( status ) {
 
         return status;
     }
 
     status = format_as_skiplist( *sl, max_size, when_full );
+    if ( status == SH_OK ) {
+
+        // only a complete skiplist can be opened
+        status = publish_object( (shr_base_s*) *sl, name, SHSL, sizeof(SHSL) - 1 );
+    }
+
     if ( status ) {
 
-        release_prev_extents( (shr_base_s*) *sl );
-        ( void ) release_mapped_memory( (shr_base_s**) sl );
-        free( *sl );
-        *sl = NULL;
+        discard_object( (shr_base_s**) sl );
 
     } else {
 

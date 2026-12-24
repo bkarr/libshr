@@ -661,6 +661,9 @@ void sharedmap_list(int argc, char *argv[], int index)
     struct stat st;
 
     while((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.') {      // left by a creator that was killed
+            continue;
+        }
         memcpy(&path[0] + offset, entry->d_name, strlen(entry->d_name) + 1);
         int rc = stat(path, &st);
         if (rc == 0 && S_ISREG(st.st_mode)) {

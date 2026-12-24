@@ -9,6 +9,10 @@
        item, in order, the count must agree, the whole depth must be there to
        fill again, and no event may be stuck.
 
+       The same for a process that creates a queue, map or skiplist, killed
+       after every CREATE_STRIDE instructions: either there is none, and it can
+       be created, or there is one, and it works.
+
     2. Processes that add and remove, most of them asleep on a full or an empty
        queue, are killed with SIGKILL at random and replaced. Items must keep
        moving, none may be delivered twice, no more may be missing than readers
@@ -19,6 +23,7 @@
     load-exclusive and store-exclusive pair never completes).
 */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -30,10 +35,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <shared_map.h>
 #include <shared_q.h>
+#include <shared_skiplist.h>
 
 #define ROOM 3              // max depth in part 1
 #define MAX_STEPS 50000     // more: the call cannot be stepped
+#define CREATE_STRIDE 13    // a create is several times longer than an add
 
 typedef enum { ADD, REMOVE, EVENT } op_e;
 
@@ -238,11 +246,173 @@ static bool every_step( const char *what, op_e op, bool lifo ) {
 }
 
 
+static bool create( char kind ) {
+
+    shr_q_s *q = NULL;
+    shr_map_s *map = NULL;
+    shr_sl_s *sl = NULL;
+
+    switch ( kind ) {
+
+        case 'q': return shr_q_create( &q, name, ROOM, SQ_READWRITE ) == SH_OK;
+        case 'm': return shr_map_create( &map, name, 0 ) == SH_OK;
+        default: return shr_sl_create( &sl, name, 0, SL_FAIL_WHEN_FULL ) == SH_OK;
+    }
+}
+
+
+// open the object by name and use it
+static bool works( char kind ) {
+
+    void *buffer = NULL;
+    size_t size = 0;
+    uint8_t *key = (uint8_t*) "key";
+    bool ok = false;
+
+    if ( kind == 'q' ) {
+
+        shr_q_s *q = NULL;
+        long v = 1, added = 0;
+
+        if ( shr_q_open( &q, name, SQ_READWRITE ) == SH_OK ) {
+
+            while ( shr_q_add( q, &v, sizeof(v) ) == SH_OK ) {
+
+                added++;
+            }
+
+            ok = added == ROOM && take( q, &v ) && v == 1;
+            shr_q_close( &q );
+        }
+
+    } else if ( kind == 'm' ) {
+
+        shr_map_s *map = NULL;
+
+        if ( shr_map_open( &map, name ) == SH_OK ) {
+
+            ok = shr_map_put( map, key, 3, "v", 1, &buffer, &size ).status == SH_OK &&
+                 shr_map_get( map, key, 3, &buffer, &size ).status == SH_OK;
+            shr_map_close( &map );
+        }
+
+    } else {
+
+        shr_sl_s *sl = NULL;
+
+        if ( shr_sl_open( &sl, name ) == SH_OK ) {
+
+            ok = shr_sl_put( sl, key, 3, key, 3, &buffer, &size ).status == SH_OK &&
+                 shr_sl_get( sl, key, 3, &buffer, &size ).status == SH_OK;
+            shr_sl_close( &sl );
+        }
+    }
+
+    free( buffer );
+    return ok;
+}
+
+
+// delete the hidden file of a creator that was killed
+static void sweep( pid_t pid ) {
+
+    char prefix[ 64 ];
+    snprintf( prefix, sizeof(prefix), ".shr_new_%d_", (int) pid );
+    DIR *dir = opendir( "/dev/shm" );
+    struct dirent *entry;
+
+    while ( dir != NULL && ( entry = readdir( dir ) ) != NULL ) {
+
+        if ( strncmp( entry->d_name, prefix, strlen( prefix ) ) == 0 ) {
+
+            shm_unlink( entry->d_name );
+        }
+    }
+
+    if ( dir != NULL ) {
+
+        closedir( dir );
+    }
+}
+
+
+static bool every_create( const char *what, char kind ) {
+
+    long bad = 0, first = 0, n = 0;
+
+    for ( bool ended = false; !ended; ) {
+
+        n += CREATE_STRIDE;
+        pid_t pid = fork();
+
+        if ( pid == 0 ) {
+
+            ptrace( PTRACE_TRACEME, 0, NULL, NULL );
+            raise( SIGSTOP );
+            create( kind );
+            raise( SIGUSR1 );
+            _exit( 0 );
+        }
+
+        int status = 0;
+        waitpid( pid, &status, 0 );
+
+        for ( long i = 0; i < n && !ended; i++ ) {
+
+            ptrace( PTRACE_SINGLESTEP, pid, NULL, NULL );
+            waitpid( pid, &status, 0 );
+            ended = !WIFSTOPPED( status ) || WSTOPSIG( status ) == SIGUSR1;
+        }
+
+        kill( pid, SIGKILL );
+        waitpid( pid, &status, 0 );
+        sweep( pid );
+
+        // in a child, as a half made object can crash or hang its user
+        pid = fork();
+
+        if ( pid == 0 ) {
+
+            alarm( 5 );
+            create( kind );         // refused if there is one
+            _exit( works( kind ) ? 0 : 1 );
+        }
+
+        waitpid( pid, &status, 0 );
+        shm_unlink( name );
+
+        if ( ( !WIFEXITED( status ) || WEXITSTATUS( status ) != 0 ) && bad++ == 0 ) {
+
+            first = n;
+        }
+
+        if ( n > MAX_STEPS ) {
+
+            printf( "%-12s cannot be single-stepped here, left out\n", what );
+            return true;
+        }
+    }
+
+    if ( bad ) {
+
+        printf( "%-12s killed at each of %ld points: %ld unusable, the first "
+                "after %ld instructions\n", what, n / CREATE_STRIDE, bad, first );
+
+    } else {
+
+        printf( "%-12s killed at each of %ld points: ok\n", what, n / CREATE_STRIDE );
+    }
+
+    return bad == 0;
+}
+
+
 /*
-    run every_step in a process of its own, on the i-th CPU allowed: parent and
+    run every_step, or every_create if kind is not 0, in a process of its own, on the i-th CPU allowed: parent and
     child take turns at every instruction, which is much faster on one CPU
 */
-static pid_t start_every_step( int i, const char *what, op_e op, bool lifo ) {
+static pid_t start_every_step( int i, const char *what, op_e op, bool lifo,
+                               char kind ) {
 
     pid_t pid = fork();
 
@@ -269,6 +439,12 @@ static pid_t start_every_step( int i, const char *what, op_e op, bool lifo ) {
     }
 
     snprintf( name, sizeof(name), "killtest_%d", (int) getpid() );
+
+    if ( kind ) {
+
+        _exit( every_create( what, kind ) ? 0 : 1 );
+    }
+
     _exit( every_step( what, op, lifo ) ? 0 : 1 );
 }
 
@@ -459,14 +635,17 @@ int main( int argc, char **argv ) {
     snprintf( name, sizeof(name), "killtest_%d", (int) getpid() );
 
     pid_t pids[] = {
-        start_every_step( 0, "add", ADD, false ),
-        start_every_step( 1, "remove", REMOVE, false ),
-        start_every_step( 2, "add lifo", ADD, true ),
-        start_every_step( 3, "remove lifo", REMOVE, true ),
-        start_every_step( 4, "add event", EVENT, false )
+        start_every_step( 0, "add", ADD, false, 0 ),
+        start_every_step( 1, "remove", REMOVE, false, 0 ),
+        start_every_step( 2, "add lifo", ADD, true, 0 ),
+        start_every_step( 3, "remove lifo", REMOVE, true, 0 ),
+        start_every_step( 4, "add event", EVENT, false, 0 ),
+        start_every_step( 5, "create queue", ADD, false, 'q' ),
+        start_every_step( 6, "create map", ADD, false, 'm' ),
+        start_every_step( 7, "create slist", ADD, false, 's' )
     };
 
-    for ( int i = 0; i < 5; i++ ) {
+    for ( int i = 0; i < 8; i++ ) {
 
         int status = 0;
         waitpid( pids[ i ], &status, 0 );

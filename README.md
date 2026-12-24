@@ -1,6 +1,6 @@
 # libshr
 
-Version: 0.21.0
+Version: 0.21.1
 
 Library of data structures that exist in POSIX shared memory to be used
 for interprocess communications.
@@ -150,11 +150,21 @@ the same way. Threads with their own handles do not hold back each other's.
 the process, and the system delivers each one to any thread that does not
 block it.
 
+#### Creating and sharing objects
+- A queue, map or skiplist gets its name only when it is complete, so an open
+finds all of it or nothing (`SH_ERR_EXIST`), and of several processes creating
+the same one, one succeeds. A process killed while creating one leaves the name
+free and a file `/dev/shm/.shr_new_*`, which can be deleted
+- Its file can be read and written by its owner only (mode 0600). To share it
+between users, change the file's mode or group; they need both read and write
+
 #### Known limits of shared_q
 - If a process is killed in the middle of a call, an item it had already taken
 is lost with it, as is the memory of at most one item, and an event it was about
 to report may not be; the queue keeps working, with its count, order and room
 intact. A call waiting on the queue may then take up to a second to notice
+- A listener (`shr_q_listen`) is told whenever an empty queue gets an item, but
+can also be told of an item that is gone when it looks
 - In adaptive LIFO mode, adds made at the same moment can pass the maximum
 depth by the number of processes or threads adding
 
@@ -163,8 +173,9 @@ depth by the number of processes or threads adding
 - A map with a memory limit that has filled with small values cannot later
 store much larger ones, because freed memory blocks are split but never merged
 - If a process is killed in the middle of a call, memory of retired indexes is
-no longer released, and one slot of the index may be left unusable; the map
-keeps working
+no longer released, one slot of the index may be left unusable, and
+`shr_map_count` may be wrong by one from then on; the map keeps working, and
+every key in it is still found
 - Read-only open is enforced by the library, not the system: the memory is
 still mapped for writing, because every read updates a shared count of calls
 in progress, and a process that can open the map at all can open it for

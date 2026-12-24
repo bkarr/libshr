@@ -531,6 +531,30 @@ So two producers are not checked to the end under weak memory.
 Of the larger configurations, `qcw_reuse`, `qcw_2p1c` and `qcw_reader_dies`
 have only been simulated, and `qcw_1p2c` and `qcw_count_dies` have no result.
 
+## Which add tells the listener
+
+`queue_signal.qnt` checks that an add to an empty queue always leads to an
+arrival signal (`shr_q_listen`) or `SQ_EVNT_NONEMPTY` event. An add links its
+item and then looks whether the queue was empty; the listener takes items until
+it finds none, and sleeps until a signal comes. The rules are N1-N3 at the top
+of the file. `noSleeper` (in `safety`): at rest, the listener is not asleep with
+an item on the queue. `neverExtra` is violated: it can be woken for nothing.
+
+```bash
+quint verify queue_signal.qnt --main sig_now --backend tlc --invariant safety
+```
+
+| module            | what                                               | states | result |
+|-------------------|----------------------------------------------------|--------|--------|
+| `sig_now`         | 3 producers x 2                                    | 2.1M   | passes |
+| `sig_lifo`        | the same, one pushing on the stack                 | 394k   | passes |
+| `sig_lifo2`       | 4 producers, two pushing on the stack              | 36k    | passes |
+| `sig_0_21_0`      | everything on the queue but one's own item counts  |        | fails: two adds at once |
+| `sig_count_stack` | N1, but counting the stack too                     |        | fails |
+| `sig_no_fence`    | `HEAD_CNT` may be an old value (N3)                |        | fails |
+
+List operations are atomic here, and N3 is a switch, not a memory model.
+
 ## Shared map (proposed protocol)
 
 `shared_map.qnt` is a design model, written before the code: it describes

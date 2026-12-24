@@ -457,6 +457,16 @@ list says what is on the queue (rules C1-C5, in `spec/queue_crash.qnt` and above
 - **C5** A sleeper looks again every second (`RECHECK_SEC`), since the process
   that should have woken it may be dead.
 
+Whether the queue was empty, which decides on the arrival signal and the
+`NONEMPTY` event, is also asked of the list, after the item is linked: an add
+counts only the items ahead of its own (rules N1-N3, in `spec/queue_signal.qnt`
+and above `lifo_add()`). Items added since must not count, or two adds at once
+each leave it to the other to tell the listener.
+
+An object is created under a hidden name and given its own with `link()` when it
+is complete (`create_hidden_object()` and `publish_object()` in
+`src/shared_int.c`), so nobody can open one that is not.
+
 What a kill still costs: the item a reader had already taken, the memory of one
 item and node, and an event whose subscription was cleared but which was not yet
 queued. In adaptive LIFO mode the depth limit is tested against two lists, so

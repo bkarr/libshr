@@ -284,6 +284,22 @@ static void test_large_data_allocation(void)
     shm_unlink("basetest");
 }
 
+static void test_huge_data_allocation(void)
+{
+    // one slot more than 8 GB: its size class, 2^31 slots, needs a long
+    shr_base_s *base = NULL;
+    shm_unlink("basetest");
+    assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
+    init_data_allocator(base, BASE);
+    base->current->array[MAX_SIZE] = 1 << 20;   // refused, so no memory is used
+    long next = base->current->array[DATA_ALLOC];
+    view_s view = alloc_data_slots(base, (1L << 30) + 1);
+    assert(view.status == SH_ERR_NOMEM);
+    assert(view.slot == 0);
+    assert(base->current->array[DATA_ALLOC] == next);
+    shm_unlink("basetest");
+}
+
 int main(void)
 {
 	test_CAS();
@@ -295,6 +311,7 @@ int main(void)
     test_free_data_slots();
     test_first_fit_allocation();
     test_large_data_allocation();
+    test_huge_data_allocation();
 
     return 0;
 }

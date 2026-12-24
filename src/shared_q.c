@@ -304,6 +304,16 @@ static long copy_vector(
         return -1;
     }
 
+    for ( int i = 0; i < vcnt; i++ ) {
+
+        if ( vector[i].type <= 0 ||
+             vector[i].len <= 0  ||
+             vector[i].base == NULL ) {
+
+            return -1;
+        }
+    }
+
     long space = calc_vector_slots( vector, vcnt );
     update_buffer_size( q->current->array, space, vcnt * sizeof(sh_vec_s) );
     view_s view = alloc_data_slots( (shr_base_s*)q, space );
@@ -322,13 +332,6 @@ static long copy_vector(
         slot += DATA_HDR;
 
         for ( int i = 0; i < vcnt; i++ ) {
-
-            if ( vector[i].type <= 0 ||
-                 vector[i].len <= 0  ||
-                 vector[i].base == NULL ) {
-
-                return -1;
-            }
 
             array[ slot++ ] = vector[ i ].type;
             array[ slot++ ] = vector[ i ].len;
@@ -537,11 +540,10 @@ static bool add_event(
         return false;
     }
 
-    // insure event is a one shot by clearing subscription atomically
-    long flag = get_event_flag(event);
-    long prev = array[FLAGS];
-
-    if (!CAS( &array[ FLAGS ], &prev, prev & ~flag ) ) {
+    // insure event is a one shot by clearing subscription atomically; only
+    // another process clearing the same one, not any change of FLAGS, means
+    // that the event is not ours to add
+    if ( !clear_flag( array, get_event_flag( event ) ) ) {
 
         return false;
     }
@@ -643,12 +645,13 @@ static bool help_tail(
 
 
 /*
-    queue_depth -- number of items on the item queue and the stack at one
-    moment, from the list itself (C1)
+    list_depth -- number of items on the item queue at one moment, from the
+    list itself (C1), with those on the stack if with_stack is true
 */
-static long queue_depth(
+static long list_depth(
 
-    shr_q_s *q          // pointer to queue, not NULL
+    shr_q_s *q,         // pointer to queue, not NULL
+    bool with_stack     // count the stack too
 
 )   {
 
@@ -670,7 +673,7 @@ static long queue_depth(
             depth++;    // linked, but the tail not yet moved on
         }
 
-        if ( top != 0 ) {
+        if ( with_stack && top != 0 ) {
 
             view = insure_in_range( (shr_base_s*) q, top + SEQ_OFFSET );
             depth += ALOAD( &view.extent->array[ top + SEQ_OFFSET ] );
@@ -689,6 +692,20 @@ static long queue_depth(
 
         SPIN_PAUSE();
     }
+}
+
+
+/*
+    queue_depth -- number of items on the item queue and the stack at one
+    moment
+*/
+static long queue_depth(
+
+    shr_q_s *q          // pointer to queue, not NULL
+
+)   {
+
+    return list_depth( q, true );
 }
 
 
@@ -727,6 +744,27 @@ static long stack_depth(
 
 
 /*
+    Was the queue empty?  (rules N1-N3 in spec/queue_signal.qnt)
+
+    An add learns it after it has linked its item, so it must not count items
+    added since: of two processes that add to an empty queue at once, each
+    would count the other's, and neither would tell the listener.
+
+    N1  an add to the item queue counts only the items ahead of its own, its
+        sequence number less HEAD_CNT, less one, and not the stack
+    N2  a push on the stack counts the items below its own and, if there are
+        none, those on the item queue
+    N3  HEAD_CNT is read at least as new as the link, and a remove that finds
+        the queue empty reads the links at least as new as HEAD. That takes a
+        full fence, which ORDER_READS() is on ARM and the DWCAS before it is
+        on x86_64
+
+    A queue that is emptied just after the link can be taken for empty, so
+    there can be a signal too many, but never one too few.
+*/
+
+
+/*
     lifo_add -- push node on the stack
 
     returns depth of the queue with it, or 0 if the queue is full
@@ -734,7 +772,8 @@ static long stack_depth(
 static long lifo_add(
 
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    long slot           // slot reference
+    long slot,          // slot reference
+    long *ahead         // out: 0 or less if the queue was empty (N2)
 
 )   {
 
@@ -744,6 +783,7 @@ static long lifo_add(
     DWORD stack_before;
     DWORD stack_after;
     long depth;
+    long below;
 
     do {
 
@@ -756,7 +796,7 @@ static long lifo_add(
 
         stack_before.high = ALOAD( &array[ STACK_HD_CNT ] );
         stack_before.low = ALOAD( &array[ STACK_HEAD ] );
-        long below = 0;
+        below = 0;
 
         if ( stack_before.low != 0 ) {
 
@@ -773,6 +813,8 @@ static long lifo_add(
 
     } while ( !DWCAS( (DWORD*) &array[ STACK_HEAD ], &stack_before, stack_after ) );
 
+    ORDER_READS();      // N3
+    *ahead = below > 0 ? below : list_depth( q, false );
     return depth;
 }
 
@@ -834,7 +876,8 @@ static void post_process_enq(
 static long fifo_add(
 
     shr_q_s *q,         // pointer to queue, not NULL
-    long slot           // slot reference
+    long slot,          // slot reference
+    long *ahead         // out: 0 or less if the queue was empty (N1)
 
 )   {
 
@@ -877,6 +920,8 @@ static long fifo_add(
             if ( DWCAS( (DWORD*) &prev[ last ], &tail_before, next_after ) ) {
 
                 (void) DWCAS( (DWORD*) &array[ TAIL ], &tail_before, next_after );
+                ORDER_READS();      // N3
+                *ahead = seq - ALOAD( &array[ HEAD_CNT ] ) - 1;
                 return depth;
             }
 
@@ -917,14 +962,15 @@ static sh_status_e enq_data(
     array[ node + VALUE_OFFSET ] = data_slot;
 
     long depth;
+    long count = 0;     // items before this one, 0 if the queue was empty
 
     if ( is_adaptive_lifo( array ) && queue_depth( q ) >= array[ LEVEL ] ) {
 
-        depth = lifo_add( q, node );
+        depth = lifo_add( q, node, &count );
 
     } else {
 
-        depth = fifo_add( q, node );
+        depth = fifo_add( q, node, &count );
     }
 
     if ( depth == 0 ) {
@@ -934,10 +980,7 @@ static sh_status_e enq_data(
         return SH_ERR_LIMIT;
     }
 
-    // items before this one now: 0 or less if it is, or was, at the front
-    long count = queue_depth( q ) - 1;
-
-    if ( count < 0 ) {
+    if ( count < 0 ) {      // removed already
 
         count = 0;
     }
@@ -1499,6 +1542,7 @@ static bool confirmed_empty(
 )   {
 
     long *array = q->current->array;
+    ORDER_READS();      // N3, after the remove this process made last
     long stack_cnt = ALOAD( &array[ STACK_HD_CNT ] );
 
     if ( ALOAD( &array[ STACK_HEAD ] ) != 0 ) {
@@ -2247,18 +2291,22 @@ extern sh_status_e shr_q_create(
         return status;
     }
 
-    status = create_base_object( (shr_base_s**) q, sizeof(shr_q_s), name, SHRQ,
-                                 sizeof(SHRQ) - 1, QVERSION );
+    status = create_hidden_object( (shr_base_s**) q, sizeof(shr_q_s), name, QVERSION );
     if ( status ) {
 
         return status;
     }
 
     status = format_as_queue( *q, max_depth, mode );
+    if ( status == SH_OK ) {
+
+        // only a complete queue can be opened
+        status = publish_object( (shr_base_s*) *q, name, SHRQ, sizeof(SHRQ) - 1 );
+    }
+
     if ( status ) {
 
-        free( *q );
-        *q = NULL;
+        discard_object( (shr_base_s**) q );
     }
 
     return status;

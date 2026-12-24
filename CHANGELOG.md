@@ -7,6 +7,37 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.1 (2026-12-23)
+
+Programs that use 0.21.0 should move to this version. The memory layout has not
+changed, so existing queues, maps and skiplists still work.
+
+- **Fixed: a map could say it was empty while it held keys.** A process killed
+  in the middle of an add leaves `shr_map_count` one too low. When that made it
+  0, get, get_attr, get_select, scan, remove and delete reported
+  `SH_ERR_EMPTY` without looking. They now always look. The count itself can
+  still be wrong by one after such a kill.
+- Fixed: adding a queue item larger than 8 GB ended the program with a failed
+  assertion, because its block size was computed in 32 bits.
+- **Fixed: a lost arrival signal, new in 0.21.0.** When two processes added to
+  an empty queue at the same moment, neither might send the `shr_q_listen`
+  signal or the `SQ_EVNT_NONEMPTY` event. One of them now always does; as
+  before, a listener can also be told of a queue that is empty again when it
+  looks. Blocking removes were not affected.
+- **Fixed: an object could be opened before it was complete.** A map opened
+  while it was being created could miss keys without an error, a skiplist could
+  hang, and a creator killed on the way left an object that crashed its users.
+  A queue, map or skiplist now gets its name only when it is complete: until
+  then, opening it returns `SH_ERR_EXIST`. A creator that is killed leaves the
+  name free, and a small file `/dev/shm/.shr_new_*` that can be deleted.
+- Fixed: a subscribed event was dropped if another process changed any of the
+  queue's flags at the same moment.
+- Fixed: `shr_q_addv` with an invalid part leaked the item's shared memory.
+- **Only the owner can now read an object's file (mode 0600, was 0644).** Other
+  users could read the data in `/dev/shm`, though they could not open the
+  object, which needs write access. To share an object between users, change
+  the mode or group of its file, as before. Objects that exist keep their mode.
+
 ## 0.21.0 (2026-12-23)
 
 **Queues must be created again, and every program that uses a queue rebuilt**:

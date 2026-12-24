@@ -27,10 +27,12 @@ THE SOFTWARE.
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/limits.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "shared_int.h"
@@ -377,12 +379,179 @@ static sh_status_e create_extent(
 
 
 /*
-    create_base_object -- creates and initializes base shared memory object
+    Creating an object
+
+    An object is made under a hidden name, and is given its own name with
+    link() once it is complete.  So whoever can open an object finds all of it
+    there, only one of several creators gets the name, and a creator killed on
+    the way leaves the name free.  What it does leave is the hidden file, which
+    nothing uses and which may be deleted.
+*/
+
+
+/*
+    create_hidden_object -- creates and initializes base shared memory object
+    under a hidden name
 
     effects:
 
     creates base structure with an extent that maps to an intitial allocation
     of shared memory
+
+    returns sh_status_e:
+    SH_OK           successful allocation/initialization
+    SH_ERR_NOMEM    not enough memory
+    SH_ERR_PATH     invalid path name
+
+*/
+extern sh_status_e create_hidden_object(
+
+    shr_base_s **base,      // address of base struct pointer -- not NULL
+    size_t size,            // size of structure to allocate
+    char const * const name,// name it is to have -- not NULL
+    long version            // version for memory layout
+
+)   {
+
+    if ( base == NULL || size < sizeof(shr_base_s) || name == NULL ) {
+
+        return SH_ERR_ARG;
+    }
+
+    // publish_object uses name in a path: keep it in the directory
+    if ( strchr( name[ 0 ] == '/' ? name + 1 : name, '/' ) != NULL ) {
+
+        *base = NULL;
+        return SH_ERR_PATH;
+    }
+
+    static long made = 0;
+    char hidden[ 80 ];
+    sh_status_e status;
+
+    do {
+
+        struct timespec now;
+        clock_gettime( CLOCK_REALTIME, &now );
+        snprintf( hidden, sizeof(hidden), "%s%ld_%ld_%ld_%ld", HIDDEN_PREFIX,
+                  (long) getpid(), (long) now.tv_sec, (long) now.tv_nsec,
+                  (long) AFA( &made, 1 ) );
+
+        status = init_base_struct( base, size, hidden,
+                                   PROT_READ | PROT_WRITE, MAP_SHARED );
+        if ( status != SH_OK ) {
+
+            return status;
+        }
+
+        status = allocate_shared_memory( *base, hidden, PAGE_SIZE );
+        if ( status != SH_OK ) {
+
+            free( (*base)->name );
+            free( *base );
+            *base = NULL;
+        }
+
+    } while ( status == SH_ERR_EXIST );
+
+    if ( status != SH_OK ) {
+
+        return status;
+    }
+
+    status = create_extent( &(*base)->current, PAGE_SIZE >> SZ_SHIFT,
+                            (*base)->fd, (*base)->prot, (*base)->flags );
+    if ( status != SH_OK ) {
+
+        (*base)->current = NULL;
+        discard_object( base );
+        return status;
+    }
+
+    (*base)->prev = (*base)->current;
+
+    // initialize base shared memory object
+    (*base)->current->array[ SIZE ] = (*base)->current->slots;
+    (*base)->current->array[ EXPAND_SIZE ] = (*base)->current->size;
+    (*base)->current->array[ DATA_ALLOC ] = BASE;
+    (*base)->current->array[ VERSION ] = version;
+
+    return SH_OK;
+}
+
+
+/*
+    publish_object -- gives a complete object its tag and its name
+
+    On error the object is unchanged, and is for the caller to discard.
+
+    returns sh_status_e:
+    SH_OK           the object can now be opened by name
+    SH_ERR_NOMEM    not enough memory
+    SH_ERR_PATH     invalid path name
+    SH_ERR_EXIST    an object of that name exists
+
+*/
+extern sh_status_e publish_object(
+
+    shr_base_s *base,       // object from create_hidden_object -- not NULL
+    char const * const name,// name to give it -- not NULL
+    char const * const tag, // tag to initialize base shared memory structure
+    int tag_len             // length of tag
+
+)   {
+
+    char *own = strdup( name );
+    if ( own == NULL ) {
+
+        return SH_ERR_NOMEM;
+    }
+
+    memcpy( &base->current->array[ OBJ ], tag, tag_len );
+
+    int from_size = sizeof(SHR_OBJ_DIR) + strlen( base->name );
+    int to_size = sizeof(SHR_OBJ_DIR) + strlen( name );
+    char from[ from_size ];
+    char to[ to_size ];
+    build_file_path( base->name, from, from_size );
+    build_file_path( name, to, to_size );
+
+    if ( link( from, to ) < 0 ) {
+
+        sh_status_e status = convert_to_status( errno );
+        free( own );
+        return status;
+    }
+
+    ( void ) shm_unlink( base->name );
+    free( base->name );
+    base->name = own;
+    return SH_OK;
+}
+
+
+/*
+    discard_object -- releases an object that was not published
+*/
+extern void discard_object(
+
+    shr_base_s **base       // address of base struct pointer -- not NULL
+
+)   {
+
+    if ( (*base)->current != NULL ) {
+
+        release_prev_extents( *base );
+    }
+
+    ( void ) release_mapped_memory( base );
+    free( *base );
+    *base = NULL;
+}
+
+
+/*
+    create_base_object -- creates and publishes a base shared memory object
 
     returns sh_status_e:
     SH_OK           successful allocation/initialization
@@ -402,46 +571,24 @@ extern sh_status_e create_base_object(
 
 )   {
 
-    if ( base == NULL || size < sizeof(shr_base_s) || name == NULL ||
-         tag == NULL || tag_len <= 0 ) {
+    if ( tag == NULL || tag_len <= 0 ) {
 
         return SH_ERR_ARG;
     }
 
-    sh_status_e status = init_base_struct( base, size, name,
-                                           PROT_READ | PROT_WRITE, MAP_SHARED );
+    sh_status_e status = create_hidden_object( base, size, name, version );
     if ( status != SH_OK ) {
 
         return status;
     }
 
-    status = allocate_shared_memory( *base, name, PAGE_SIZE );
+    status = publish_object( *base, name, tag, tag_len );
     if ( status != SH_OK ) {
 
-        free( *base );
-        *base = NULL;
-        return status;
+        discard_object( base );
     }
 
-    status = create_extent( &(*base)->current, PAGE_SIZE >> SZ_SHIFT,
-                            (*base)->fd, (*base)->prot, (*base)->flags );
-    if ( status != SH_OK ) {
-
-        free( *base );
-        *base = NULL;
-        return status;
-    }
-
-    (*base)->prev = (*base)->current;
-
-    // initialize base shared memory object
-    (*base)->current->array[ SIZE ] = (*base)->current->slots;
-    (*base)->current->array[ EXPAND_SIZE ] = (*base)->current->size;
-    (*base)->current->array[ DATA_ALLOC ] = BASE;
-    (*base)->current->array[ VERSION ] = version;
-    memcpy(&(*base)->current->array[ OBJ ], tag, tag_len);
-
-    return SH_OK;
+    return status;
 }
 
 
@@ -1304,7 +1451,7 @@ static long lookup_freed_data(
         SPIN_PAUSE();
     }
 
-    array[ before.low ] =  1 << ( ( ( bucket - MEM_BKT_START ) >> 1 ) + 2 );
+    array[ before.low ] =  1L << ( ( ( bucket - MEM_BKT_START ) >> 1 ) + 2 );
     return before.low;
 }
 
@@ -1514,7 +1661,7 @@ extern view_s alloc_data_slots(
     if ( __builtin_popcountl( slots ) > 1 ) {
 
         // round up to next power of 2
-        slots = 1 << (LONG_BIT - __builtin_clzl( slots ) );
+        slots = 1L << (LONG_BIT - __builtin_clzl( slots ) );
     }
 
     view_s view = realloc_data_slots( base, slots );

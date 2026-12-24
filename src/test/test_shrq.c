@@ -25,7 +25,10 @@ THE SOFTWARE.
 
 #include <assert.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -1327,6 +1330,109 @@ static void test_head(void)
 }
 
 
+static void test_refused_vector(void)
+{
+    // a vector with an empty part is refused, and takes no memory
+    shr_q_s *q = NULL;
+    char part[4000] = {0};
+    sh_vec_s vector[2] = {{.type = SH_ASCII_T, .base = part, .len = sizeof(part)},
+                          {.type = SH_ASCII_T, .base = part, .len = 0}};
+    shm_unlink("testq");
+    assert(shr_q_create(&q, "testq", 0, SQ_READWRITE) == SH_OK);
+    long *array = ((shr_base_s*)q)->current->array;
+    long next = array[DATA_ALLOC];
+    assert(shr_q_addv(q, vector, 2, SH_OBJ_T) == SH_ERR_ARG);
+    assert(array[DATA_ALLOC] == next);
+    assert(shr_q_destroy(&q) == SH_OK);
+}
+
+
+static void test_created_file(void)
+{
+    // for the owner only, and with no hidden file left behind
+    shr_q_s *q = NULL;
+    struct stat st;
+    shm_unlink("testq");
+    assert(shr_q_create(&q, "testq", 0, SQ_READWRITE) == SH_OK);
+    assert(stat(SHR_OBJ_DIR "testq", &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+    assert(st.st_nlink == 1);
+    shr_q_s *other = NULL;
+    assert(shr_q_create(&other, "testq", 0, SQ_READWRITE) == SH_ERR_EXIST);
+    assert(shr_q_create(&other, "../tmp/testq", 0, SQ_READWRITE) == SH_ERR_PATH);
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "%s%ld_", HIDDEN_PREFIX, (long)getpid());
+    DIR *dir = opendir(SHR_OBJ_DIR);
+    struct dirent *entry;
+    assert(dir != NULL);
+    while ((entry = readdir(dir)) != NULL) {
+        assert(strncmp(entry->d_name, prefix, strlen(prefix)) != 0);
+    }
+    closedir(dir);
+    assert(shr_q_destroy(&q) == SH_OK);
+}
+
+
+#define RACE_ROUNDS 20000
+
+static shr_q_s *race_q;
+static long race_round;
+static long race_added;
+
+static void *race_adder(void *arg)
+{
+    long v = 1;
+    for (long r = 1; r <= RACE_ROUNDS; r++) {
+        while (__atomic_load_n(&race_round, __ATOMIC_ACQUIRE) < r) {
+            sched_yield();
+        }
+        assert(shr_q_add(race_q, &v, sizeof(v)) == SH_OK);
+        __atomic_fetch_add(&race_added, 1, __ATOMIC_ACQ_REL);
+    }
+    return arg;
+}
+
+
+static void test_two_adds_at_once(bool lifo)
+{
+    // whichever of two adds to an empty queue is first, the listener is told
+    pthread_t threads[2];
+    sigset_t arrival, before;
+    struct timespec none = {0};
+    void *buffer = NULL;
+    size_t size = 0;
+    race_round = race_added = 0;
+    sigemptyset(&arrival);
+    sigaddset(&arrival, SIGRTMIN);
+    assert(pthread_sigmask(SIG_BLOCK, &arrival, &before) == 0);
+    shm_unlink("testq");
+    assert(shr_q_create(&race_q, "testq", 0, SQ_READWRITE) == SH_OK);
+    if (lifo) {
+        assert(shr_q_level(race_q, 1) == SH_OK);
+        assert(shr_q_limit_lifo(race_q, true) == SH_OK);
+    }
+    assert(shr_q_listen(race_q, SIGRTMIN) == SH_OK);
+    assert(pthread_create(&threads[0], NULL, race_adder, NULL) == 0);
+    assert(pthread_create(&threads[1], NULL, race_adder, NULL) == 0);
+    for (long r = 1; r <= RACE_ROUNDS; r++) {
+        assert(shr_q_subscribe(race_q, SQ_EVNT_NONEMPTY) == SH_OK);
+        __atomic_store_n(&race_round, r, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&race_added, __ATOMIC_ACQUIRE) < 2 * r) {
+            sched_yield();
+        }
+        assert(sigtimedwait(&arrival, NULL, &none) == SIGRTMIN);
+        while (sigtimedwait(&arrival, NULL, &none) == SIGRTMIN);
+        assert(shr_q_event(race_q) == SQ_EVNT_NONEMPTY);
+        while (shr_q_remove(race_q, &buffer, &size).status == SH_OK);
+    }
+    pthread_join(threads[0], NULL);
+    pthread_join(threads[1], NULL);
+    free(buffer);
+    assert(shr_q_destroy(&race_q) == SH_OK);
+    assert(pthread_sigmask(SIG_SETMASK, &before, NULL) == 0);
+}
+
+
 int main(void)
 {
     set_signal_handlers();
@@ -1373,6 +1479,10 @@ int main(void)
     test_codel_algorithm();
     test_adaptive_lifo();
     test_head();
+    test_refused_vector();
+    test_created_file();
+    test_two_adds_at_once(false);
+    test_two_adds_at_once(true);
 
     return 0;
 }

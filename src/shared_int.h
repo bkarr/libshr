@@ -35,8 +35,11 @@ typedef volatile long atomictype;
 #define LONG_BIT (CHAR_BIT * sizeof(long))
 
 // define unchanging file system related constants
-#define FILE_MODE (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+// the owner only: objects are always opened for reading and writing, so more
+// than that let others read the data but not use the object
+#define FILE_MODE (S_IRUSR | S_IWUSR)
 #define SHR_OBJ_DIR "/dev/shm/"
+#define HIDDEN_PREFIX ".shr_new_"   // name of an object still being created
 
 
 // musl's <limits.h> defines PAGE_SIZE as a macro, which would replace the
@@ -344,6 +347,24 @@ extern sh_status_e create_base_object(
     char const * const tag, // tag to initialize base shared memory structure
     int tag_len,            // length of tag
     long version            // version for memory layout
+);
+
+extern sh_status_e create_hidden_object(
+    shr_base_s **base,      // address of base struct pointer -- not NULL
+    size_t size,            // size of structure to allocate
+    char const * const name,// name it is to have -- not NULL
+    long version            // version for memory layout
+);
+
+extern sh_status_e publish_object(
+    shr_base_s *base,       // object from create_hidden_object -- not NULL
+    char const * const name,// name to give it -- not NULL
+    char const * const tag, // tag to initialize base shared memory structure
+    int tag_len             // length of tag
+);
+
+extern void discard_object(
+    shr_base_s **base       // address of base struct pointer -- not NULL
 );
 
 extern void prime_list(

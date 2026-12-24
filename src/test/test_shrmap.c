@@ -2863,6 +2863,45 @@ static void test_notify( void ) {
 }
 
 
+/*
+    a process killed after it published an entry and before it raised COUNT
+    leaves the key in a map whose count is 0
+*/
+static void test_count_too_low( void ) {
+
+    shr_map_s *map = NULL;
+    void *buffer = NULL;
+    size_t buff_size = 0;
+    uint8_t *key = (uint8_t*) "key";
+    uint8_t *other = (uint8_t*) "other";
+    uint64_t cursor = 0;
+
+    shm_unlink( "testcount" );
+    assert( shr_map_create( &map, "testcount", 0 ) == SH_OK );
+    long token = shr_map_add( map, key, 3, "value", 5, &buffer, &buff_size ).token;
+    long *count = &( (shr_base_s*) map )->current->array[ COUNT ];
+    *count = 0;
+
+    assert( shr_map_get( map, key, 3, &buffer, &buff_size ).status == SH_OK );
+    assert( shr_map_get_attr( map, key, 3, &buffer, &buff_size ).status == SH_OK );
+    assert( shr_map_get_select( map, key, 3, 0, 0, 5, &buffer, &buff_size ).status == SH_OK );
+    assert( shr_map_scan( map, &cursor, NULL, 0, 0, 0, &buffer, &buff_size ).status == SH_OK );
+    assert( shr_map_scan( map, &cursor, NULL, 0, 0, 0, &buffer, &buff_size ).status == SH_ERR_EMPTY );
+    assert( cursor == 0 );
+    assert( shr_map_get( map, other, 5, &buffer, &buff_size ).status == SH_ERR_EMPTY );
+    assert( shr_map_delete( map, key, 3, &buffer, &buff_size, token ).status == SH_OK );
+
+    assert( shr_map_add( map, key, 3, "value", 5, &buffer, &buff_size ).status == SH_OK );
+    *count = 0;
+    assert( shr_map_remove( map, key, 3, &buffer, &buff_size ).status == SH_OK );
+    *count = 0;
+    assert( shr_map_get( map, key, 3, &buffer, &buff_size ).status == SH_ERR_EMPTY );
+
+    free( buffer );
+    assert( shr_map_destroy( &map ) == SH_OK );
+}
+
+
 static void test_read_only( void ) {
 
     shr_map_s *map = NULL;
@@ -2973,6 +3012,7 @@ int main( void ) {
     test_scan();
     test_notify();
     test_read_only();
+    test_count_too_low();
 
     return 0;
 }

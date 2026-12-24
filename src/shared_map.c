@@ -3042,19 +3042,23 @@ extern sh_status_e shr_map_create_mode(
         return status;
     }
 
-    status = create_base_object( (shr_base_s**) map, sizeof(shr_map_s), name, SHMP,
-                                 sizeof(SHMP) - 1, MPVERSION );
+    status = create_hidden_object( (shr_base_s**) map, sizeof(shr_map_s), name, MPVERSION );
     if ( status ) {
 
         return status;
     }
 
     status = format_as_map( *map, max_size, when_full );
+    if ( status == SH_OK ) {
+
+        // only a complete map can be opened
+        status = publish_object( (shr_base_s*) *map, name, SHMP, sizeof(SHMP) - 1 );
+    }
+
     if ( status ) {
 
-        free( *map );
-        *map = NULL;
-    
+        discard_object( (shr_base_s**) map );
+
     } else {
 
         (*map)->seed = (uint32_t) (*map)->current->array[ SEED ];
@@ -3100,6 +3104,29 @@ extern sm_full_e shr_map_when_full(
 }
 
 
+/*
+    say_if_empty -- turns a confirmed miss into SH_ERR_EMPTY on an empty map
+
+    COUNT is changed in a step of its own after an entry is published or
+    marked dead, so a process killed in between leaves it wrong for good, and
+    it can be 0 with keys in the map.  Only a lookup may say that a key is
+    absent; COUNT only chooses between two ways to report it.
+*/
+static void say_if_empty(
+
+    shr_map_s *map,             // pointer to map, guarded
+    sm_item_s *result           // result of a lookup
+
+)   {
+
+    if ( result->status == SH_ERR_NO_MATCH &&
+         ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
+
+        result->status = SH_ERR_EMPTY;
+    }
+}
+
+
 extern sm_item_s shr_map_delete(
     shr_map_s *map,			    // pointer to map structure -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
@@ -3128,13 +3155,8 @@ extern sm_item_s shr_map_delete(
 
     guard_map_memory( map );
 
-    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
-
-        unguard_map_memory( map );
-        return (sm_item_s) { .status = SH_ERR_EMPTY };
-    }
-
     sm_item_s result = hash_delete( map, key, klength, buffer, buff_size, token );
+    say_if_empty( map, &result );
 
     unguard_map_memory( map );
     return result;
@@ -3523,13 +3545,8 @@ extern sm_item_s shr_map_get(
 
     guard_map_memory( map );
 
-    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
-
-        unguard_map_memory( map );
-        return (sm_item_s) { .status = SH_ERR_EMPTY };
-    }
-
     sm_item_s result = hash_find( map, key, klength, buffer, buff_size );
+    say_if_empty( map, &result );
 
     unguard_map_memory( map );
     return result;
@@ -3591,13 +3608,6 @@ extern sm_item_s shr_map_scan(
     }
 
     guard_map_memory( map );
-
-    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
-
-        unguard_map_memory( map );
-        *cursor = 0;
-        return (sm_item_s) { .status = SH_ERR_EMPTY };
-    }
 
     sm_item_s result = map_scan( map, cursor, prefix, plength, after_token, flags,
                                  buffer, buff_size );
@@ -3843,13 +3853,8 @@ extern sm_item_s shr_map_get_select(
 
     guard_map_memory( map );
 
-    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
-
-        unguard_map_memory( map );
-        return (sm_item_s) { .status = SH_ERR_EMPTY };
-    }
-
     sm_item_s result = hash_select_value( map, key, klength, ordinal, offset, length, buffer, buff_size );
+    say_if_empty( map, &result );
 
     unguard_map_memory( map );
     return result;
@@ -3895,13 +3900,8 @@ extern sm_item_s shr_map_get_attr(
 
     guard_map_memory( map );
 
-    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
-
-        unguard_map_memory( map );
-        return (sm_item_s) { .status = SH_ERR_EMPTY };
-    }
-
     sm_item_s result = hash_value_attr( map, key, klength, buffer, buff_size );
+    say_if_empty( map, &result );
 
     unguard_map_memory( map );
     return result;
@@ -4250,13 +4250,8 @@ extern sm_item_s shr_map_remove(
 
     guard_map_memory( map );
 
-    if ( ALOAD( &map->current->array[ COUNT ] ) == 0 ) {
-
-        unguard_map_memory( map );
-        return (sm_item_s) { .status = SH_ERR_EMPTY };
-    }
-
     sm_item_s result = hash_remove( map, key, klength, buffer, buff_size );
+    say_if_empty( map, &result );
 
     unguard_map_memory( map );
     return result;
