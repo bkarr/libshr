@@ -19,9 +19,9 @@ the same name:
 
 `sh ci/dist.sh` builds the library and makes the archive for the machine and C
 library it runs on, in `dist/`. It then unpacks the archive, builds a program
-against each of its libraries and runs it, and runs the utilities. On x86_64
-it refuses a library that calls libatomic for `DWCAS`, which on musl would not
-be atomic between processes. The entries are in name order and owned by root.
+against each of its libraries and runs it, and runs the utilities. It
+refuses a library that calls libatomic for `DWCAS`, which may not be atomic
+between processes. The entries are in name order and owned by root.
 
 The `gnu` archives are built on Ubuntu 22.04, so they need glibc 2.35 or
 later. The aarch64 archives are the generic build. For an older system

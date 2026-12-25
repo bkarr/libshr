@@ -226,14 +226,16 @@ static inline char CAS(
 
 /*
  * Double-Word Compare-And-Swap (128-bit)
- * x86_64: inline LOCK CMPXCHG16B (requires -mcx16), through the __sync
- *         builtin. GCC 7 and later never inline a 16 byte __atomic compare
- *         and exchange: they call libatomic, which picks CMPXCHG16B at run
- *         time with an ifunc on glibc, but on musl, which has no ifuncs,
- *         takes a mutex private to the process. That is neither lock-free
- *         nor atomic between processes (the queue harness hangs on it).
- * ARM64:  __atomic builtin: a call to libatomic (CASP with LSE, else an
- *         LDXP/STXP loop) or inline CASPAL, depending on the compiler
+ * Both use the __sync builtin. GCC 7 and later never inline a 16 byte
+ * __atomic compare and exchange: they call libatomic, which may take a lock
+ * private to the process. It does on musl, and on ARM64 in the static
+ * libatomic.a of GCC 11 (Amazon Linux 2023). That is neither lock-free nor
+ * atomic between processes: updates are lost, and shrq_killtest hangs.
+ *
+ * x86_64: inline LOCK CMPXCHG16B (requires -mcx16)
+ * ARM64:  inline CASPAL with LSE, else an inline LDXP/STLXP loop; with
+ *         -moutline-atomics a call to libgcc's __aarch64_cas16_sync, which
+ *         picks between them at run time
  *
  * Note: The DWORD union must be 16-byte aligned for both architectures.
  *
@@ -245,7 +247,7 @@ static inline char DWCAS(
     DWORD *old,
     DWORD new
 ) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     /* A full barrier, stronger than the acquire-release used elsewhere. */
     __int128 expected = old->full;
     __int128 seen = __sync_val_compare_and_swap( &mem->full, expected,

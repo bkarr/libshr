@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.21.1 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
+Version: 0.21.2 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
 License: MIT
 
 The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
@@ -223,7 +223,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 - `AFS(mem, v)` - atomic fetch-and-sub
 - `ALOAD(mem)` - ordered (acquire) load of one word; every load of shared map state uses it
 - `ORDER_READS()` - makes later plain loads at least as new as earlier ones; brackets bulk reads such as `memcpy` of a pair
-- The `__atomic_*` builtins with `__ATOMIC_ACQ_REL`, except `DWCAS` on x86_64: `__sync_val_compare_and_swap`, which GCC inlines as `lock cmpxchg16b` (a full barrier). GCC never inlines a 16 byte `__atomic` compare and exchange; it calls libatomic, which on musl takes a mutex private to the process (not lock-free, not atomic between processes). `nm src/*.o | grep atomic_compare_exchange_16` shows a build that still calls it
+- The `__atomic_*` builtins with `__ATOMIC_ACQ_REL`, except `DWCAS` on x86_64 and ARM64: `__sync_val_compare_and_swap` (a full barrier), which GCC inlines as `lock cmpxchg16b`, or on ARM64 as `caspal` or an `ldxp`/`stlxp` loop (with `-moutline-atomics`, a call to libgcc's `__aarch64_cas16_sync`). GCC never inlines a 16 byte `__atomic` compare and exchange; it calls libatomic, which on musl, and in the static `libatomic.a` of GCC 11 on ARM64 (Amazon Linux 2023), takes a lock private to the process (not lock-free, not atomic between processes). `nm src/*.o | grep atomic_compare_exchange_16` shows a build that still calls it
 
 ### Build System Structure
 

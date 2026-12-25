@@ -7,6 +7,16 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.2 (2026-12-25)
+
+- **Fixed: on ARM64, programs that link libatomic statically could lose updates
+  or hang.** The 16 byte compare and swap was left to libatomic, and the static
+  one of GCC 11 (Amazon Linux 2023) takes a lock private to the process, so
+  processes sharing a queue, map or skiplist did not exclude each other. It is
+  now done without libatomic, as on x86_64. Rebuild such programs with this
+  version. Programs that use the shared `libatomic.so` of Amazon Linux 2023
+  were not affected. The memory layout has not changed.
+
 ## 0.21.1 (2026-12-23)
 
 Programs that use 0.21.0 should move to this version. The memory layout has not

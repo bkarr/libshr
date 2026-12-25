@@ -20,10 +20,9 @@ name=libshr-$version-$arch-linux-$libc
 make all
 
 # GCC calls libatomic for a 16 byte compare and exchange unless told not to,
-# and on musl that takes a lock private to the process (see DWCAS).
-if [ "$arch" = x86_64 ] &&
-   nm lib/libshr.a | grep -q '__atomic_compare_exchange_16'; then
-    fail "libshr.a calls __atomic_compare_exchange_16, not cmpxchg16b"
+# and that can take a lock private to the process (see DWCAS).
+if nm lib/libshr.a | grep -q '__atomic_compare_exchange_16'; then
+    fail "libshr.a calls __atomic_compare_exchange_16 in libatomic"
 fi
 
 tmp=$(mktemp -d)
