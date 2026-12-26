@@ -12,7 +12,7 @@ TESTQ = test_shrq
 TESTMAP = test_shrmap
 TESTSL = test_shrsl
 TESTS = $(TESTINT) $(TESTSHR) $(TESTQ) $(TESTMAP) $(TESTSL)
-LIB = -lrt -lpthread -latomic
+LIB = -lrt -lpthread
 
 # ARCH_FLAGS passed from parent Makefile, or detect if run standalone
 UNAME_M := $(shell uname -m)

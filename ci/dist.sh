@@ -19,10 +19,10 @@ name=libshr-$version-$arch-linux-$libc
 
 make all
 
-# GCC calls libatomic for a 16 byte compare and exchange unless told not to,
-# and that can take a lock private to the process (see DWCAS).
-if nm lib/libshr.a | grep -q '__atomic_compare_exchange_16'; then
-    fail "libshr.a calls __atomic_compare_exchange_16 in libatomic"
+# Nothing links with libatomic, which can take a lock private to the process
+# (see DWCAS), but some compilers add it by themselves.
+if nm lib/libshr.a | grep ' U __atomic_'; then
+    fail "libshr.a calls libatomic"
 fi
 
 tmp=$(mktemp -d)
@@ -72,9 +72,9 @@ int main( void )
 }
 C
 gcc -I"$got/include" "$tmp/try.c" -o "$tmp/try-static" \
-    -L"$got/lib" -l:libshr.a -lrt -lpthread -latomic
+    -L"$got/lib" -l:libshr.a -lrt -lpthread
 gcc -I"$got/include" "$tmp/try.c" -o "$tmp/try-shared" \
-    -L"$got/lib" -lshr -lrt -lpthread -latomic
+    -L"$got/lib" -lshr -lrt -lpthread
 "$tmp/try-static" || fail "a program linked with the archive's libshr.a fails"
 LD_LIBRARY_PATH=$got/lib "$tmp/try-shared" ||
     fail "a program linked with the archive's libshr.so fails"

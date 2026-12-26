@@ -1,6 +1,6 @@
 # libshr
 
-Version: 0.21.2
+Version: 0.21.3
 
 Library of data structures that exist in POSIX shared memory to be used
 for interprocess communications.
@@ -204,7 +204,7 @@ or put of that key unlinks it; the skiplist keeps working
 ***
 
 ## Dependencies
-- gcc or clang with the `__atomic` builtins, including a 128 bit compare and exchange (links with libatomic)
+- gcc or clang with the `__atomic` builtins, including a 128 bit compare and swap (libatomic is not needed)
 - x86_64 with the cmpxchg16b instruction, or ARM64
 - POSIX shared memory, semaphores and real time signals
 - Removed explicit dependency on little endian ordering, but big endian ordering untested.

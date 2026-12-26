@@ -4,7 +4,7 @@ SHELL = /bin/sh
 
 CC = gcc
 EXE = sharedmap
-LIB = -L../lib -l:libshr.a -lrt -lpthread -latomic
+LIB = -L../lib -l:libshr.a -lrt -lpthread
 
 # Architecture detection
 UNAME_M := $(shell uname -m)

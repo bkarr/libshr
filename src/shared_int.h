@@ -228,9 +228,11 @@ static inline char CAS(
  * Double-Word Compare-And-Swap (128-bit)
  * Both use the __sync builtin. GCC 7 and later never inline a 16 byte
  * __atomic compare and exchange: they call libatomic, which may take a lock
- * private to the process. It does on musl, and on ARM64 in the static
- * libatomic.a of GCC 11 (Amazon Linux 2023). That is neither lock-free nor
- * atomic between processes: updates are lost, and shrq_killtest hangs.
+ * private to the process. It does on x86_64 musl, and on ARM64 in GCC 12 and
+ * earlier (Ubuntu 22.04, Debian 12, the static one of Amazon Linux 2023) and,
+ * without LSE2, in GCC 13. That is neither lock-free nor atomic between
+ * processes: updates are lost, and shrq_killtest hangs. So nothing here links
+ * with libatomic: a call to it should fail to link.
  *
  * x86_64: inline LOCK CMPXCHG16B (requires -mcx16)
  * ARM64:  inline CASPAL with LSE, else an inline LDXP/STLXP loop; with

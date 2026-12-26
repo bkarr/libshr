@@ -12,7 +12,7 @@ TESTQ = test_shrq
 TESTMAP = test_shrmap
 TESTSL = test_shrsl
 TESTS = $(TESTINT) $(TESTSHR) $(TESTQ) $(TESTMAP) $(TESTSL)
-LIB = -lrt -lpthread -latomic
+LIB = -lrt -lpthread
 
 # Architecture detection
 UNAME_M := $(shell uname -m)

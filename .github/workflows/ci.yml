@@ -9,12 +9,13 @@ on:
 jobs:
   # Build, unit tests and the stress harnesses on native runners of both
   # architectures: no emulation, so the ARM job runs on a real weakly
-  # ordered memory model.
+  # ordered memory model. Ubuntu 22.04 on ARM is there for its libatomic, which
+  # takes a lock private to the process: shrq_killtest hangs if libshr uses it.
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-22.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

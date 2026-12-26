@@ -7,6 +7,16 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.3 (2026-12-25)
+
+- **Correction to 0.21.2: more ARM64 programs were affected than its notes
+  say.** On Ubuntu 22.04 and Debian 12 the shared `libatomic.so` also takes a
+  lock private to the process, so there dynamically linked programs that use
+  0.21.1 or earlier can lose updates or hang too. Move them to 0.21.2 or later.
+- libshr no longer links with libatomic, and `libshr.so` no longer depends on
+  it. Programs that use libshr can drop `-latomic`, unless they need it
+  themselves. The code of the library and the memory layout have not changed.
+
 ## 0.21.2 (2026-12-25)
 
 - **Fixed: on ARM64, programs that link libatomic statically could lose updates

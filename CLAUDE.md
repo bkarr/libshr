@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 libshr is a C library implementing lock-free data structures in POSIX shared memory for high-performance interprocess communication (IPC). The primary component is `shared_q`, an inter-process queue supporting arbitrary-sized data with lock-free operations using atomic primitives (CAS, DWCAS).
 
-Version: 0.21.2 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
+Version: 0.21.3 (also in `VERSION`, which builds of dependent projects read; keep it, README.md and this line in step)
 License: MIT
 
 The second component is `shared_map`, a lock-free associative map of key/value pairs in shared memory. It is part of `lib/libshr.a` and `lib/libshr.so`, with its header `include/shared_map.h` installed alongside the queue's. Its concurrency protocol was modelled in Quint before it was written (see `spec/`).
@@ -114,7 +114,7 @@ cd shrsl_harness
 The same checks as the map harness, plus a walk in order with `shr_sl_next` that must agree with the gets and the count and return keys in increasing order. Keys are `key-%08ld`, so most share their 8 byte prefix and every comparison reads the pair (K1). A put counts as an insert when it returns no old value. With a limit, `SH_ERR_LIMIT` (admission, E3) is counted as refused, not a failure. With one rule removed at a time (scratch copies, not kept), it fails or hangs for V2, V3, S3's link re-read, S7, S1, S6 and K2; it does not catch S3's token re-read, K1 or S5, whose windows are a few instructions wide.
 
 ### Continuous Integration
-`.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above and `shrq_killtest` `ROUNDS` times (the queue harness with `<ncpus>` capped at `nproc` and more threads per CPU, the same total) (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
+`.github/workflows/ci.yml` runs on native x86_64 and ARM64 runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, and `ubuntu-22.04-arm`, whose libatomic takes a lock): `make all`, `make check`, `make examples` and `ci/stress.sh`, which runs every harness configuration above and `shrq_killtest` `ROUNDS` times (the queue harness with `<ncpus>` capped at `nproc` and more threads per CPU, the same total) (default 3) and reports a run over `LIMIT` seconds (default 300) as `HUNG`. It also builds `graviton2`..`graviton5` on the ARM runner (testing all but `graviton5`, whose `-march=armv9.2-a` is newer than the runner's cores), `rh7`, and builds and tests under musl in Alpine on both architectures (with `docker run`, since JavaScript actions do not run in an Alpine container on ARM).
 
 ### Releases
 `.github/workflows/release.yml`, described in `docs/RELEASING.md`: a pushed tag `v<version>` runs all of `ci.yml`, builds the archives and publishes a GitHub release. Its steps are scripts that also run locally: `ci/release-check.sh <tag>` (the tag, `VERSION`, README.md, this file and `CHANGELOG.md` agree), `ci/release-notes.sh <version>` (that version's section of `CHANGELOG.md`, the release text) and `ci/dist.sh` (builds, packs `dist/libshr-<version>-<arch>-linux-<gnu|musl>.tar.gz`, and tries the unpacked archive; also run by `ci.yml`). Record changes that users see under `## Unreleased` in `CHANGELOG.md`.
@@ -223,7 +223,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 - `AFS(mem, v)` - atomic fetch-and-sub
 - `ALOAD(mem)` - ordered (acquire) load of one word; every load of shared map state uses it
 - `ORDER_READS()` - makes later plain loads at least as new as earlier ones; brackets bulk reads such as `memcpy` of a pair
-- The `__atomic_*` builtins with `__ATOMIC_ACQ_REL`, except `DWCAS` on x86_64 and ARM64: `__sync_val_compare_and_swap` (a full barrier), which GCC inlines as `lock cmpxchg16b`, or on ARM64 as `caspal` or an `ldxp`/`stlxp` loop (with `-moutline-atomics`, a call to libgcc's `__aarch64_cas16_sync`). GCC never inlines a 16 byte `__atomic` compare and exchange; it calls libatomic, which on musl, and in the static `libatomic.a` of GCC 11 on ARM64 (Amazon Linux 2023), takes a lock private to the process (not lock-free, not atomic between processes). `nm src/*.o | grep atomic_compare_exchange_16` shows a build that still calls it
+- The `__atomic_*` builtins with `__ATOMIC_ACQ_REL`, except `DWCAS` on x86_64 and ARM64: `__sync_val_compare_and_swap` (a full barrier), which GCC inlines as `lock cmpxchg16b`, or on ARM64 as `caspal` or an `ldxp`/`stlxp` loop (with `-moutline-atomics`, a call to libgcc's `__aarch64_cas16_sync`). GCC never inlines a 16 byte `__atomic` compare and exchange; it calls libatomic, which on x86_64 musl, and on ARM64 in GCC 12 and earlier (and in GCC 13 on a CPU without LSE2), takes a lock private to the process (not lock-free, not atomic between processes). Nothing links with libatomic, so such a call should fail to link. `nm src/*.o | grep atomic_compare_exchange_16` shows a build that still calls it
 
 ### Build System Structure
 
@@ -267,7 +267,7 @@ The `sharedq` utility provides queue operations from the shell:
 ## Platform Dependencies
 
 **Current platform support:**
-- Requires the GCC/Clang `__atomic_*` builtins, including a 128-bit compare-and-exchange (linked with `-latomic`)
+- Requires the GCC/Clang `__atomic_*` builtins, and the 16 byte `__sync` compare-and-swap. Nothing links with `-latomic`: do not add it
 - x86_64: needs the `cmpxchg16b` instruction (`-mcx16` flag), inlined by `DWCAS`
 - ARM64: generic builds use `-march=armv8-a -moutline-atomics` (LSE detected at run time); the Graviton targets set `-mcpu` / `-march` for that core
 - Uses POSIX shared memory (`/dev/shm/`), semaphores, real-time signals

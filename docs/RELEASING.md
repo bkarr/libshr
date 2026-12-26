@@ -20,8 +20,8 @@ the same name:
 `sh ci/dist.sh` builds the library and makes the archive for the machine and C
 library it runs on, in `dist/`. It then unpacks the archive, builds a program
 against each of its libraries and runs it, and runs the utilities. It
-refuses a library that calls libatomic for `DWCAS`, which may not be atomic
-between processes. The entries are in name order and owned by root.
+refuses a library that calls libatomic, whose 16 byte compare and exchange may
+not be atomic between processes. The entries are in name order and owned by root.
 
 The `gnu` archives are built on Ubuntu 22.04, so they need glibc 2.35 or
 later. The aarch64 archives are the generic build. For an older system
@@ -68,7 +68,7 @@ were made, and tag again.
 name=libshr-0.21.0-x86_64-linux-gnu
 sha256sum -c $name.tar.gz.sha256
 tar -xzf $name.tar.gz
-gcc -I$name/include prog.c -L$name/lib -l:libshr.a -lrt -lpthread -latomic
+gcc -I$name/include prog.c -L$name/lib -l:libshr.a -lrt -lpthread
 ```
 
 The archives are not signed; the sums guard against a damaged download, not a
