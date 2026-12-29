@@ -7,6 +7,11 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.5 (2026-12-29)
+
+Rebuild every program that uses the queue. The memory layout has not changed, so
+existing queues still work. Maps and skiplists are not affected.
+
 - **Fixed: after one `shr_q_prod`, nothing waited on that queue any more.**
   `shr_q_prod` ends the removes that are waiting. But every later
   `shr_q_remove_wait` and `shr_q_remove_timedwait` on that queue, in any process,
@@ -20,8 +25,6 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
   instructions, made a remove return `SH_ERR_EMPTY`. The item was not lost, and
   the next remove got it. `shr_q_event`, `shr_q_head` and `shr_q_clean` had the
   same fault.
-
-The memory layout has not changed.
 
 ## 0.21.4 (2026-12-28)
 
