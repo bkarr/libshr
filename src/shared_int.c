@@ -635,6 +635,16 @@ extern void init_data_allocator(
     long *array = base->current->array;
     array[ DATA_ALLOC ] = start;
 
+    /*
+     * Numbers start at 1. A node that is used again is cleared, and add_end
+     * and fifo_add then store its slot and its number one after the other. If
+     * the first spare node had the number 0, it would for that moment again be
+     * what the free list's tail named at the start, and a process that read
+     * the tail then could link its node to it, into whatever list it is put on
+     * now (spec/node_lists_wm.qnt, nlw_first_before).
+     */
+    array[ ID_CNTR ] = 1;
+
     // intialize free index item pool
     prime_list( base, IDX_SIZE, FREE_HEAD, FREE_HD_CNT, FREE_TAIL, FREE_TL_CNT );
 }
@@ -1130,7 +1140,16 @@ extern void add_end(
 
         } else {
 
-            DWORD tail_after = *( (DWORD* volatile) &array[ next ] );
+            /*
+             * Slot first, then its number at least as new. One plain load of
+             * both is two loads on ARM before ARMv8.4: the tail could get the
+             * new slot with the old number, which no DWCAS on the tail or on
+             * that node expects, and every later add_end would spin for ever
+             * (spec/node_lists_wm.qnt, nlw_help_before).
+             */
+            DWORD tail_after;
+            tail_after.low = ALOAD( &array[ next ] );
+            tail_after.high = ALOAD( &array[ next + 1 ] );
             (void) DWCAS( (DWORD*) &array[ tail ], &tail_before, tail_after );
         }
 

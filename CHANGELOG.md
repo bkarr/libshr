@@ -7,6 +7,17 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+- **Fixed: two ways a queue could stop working, after which adds or removes
+  never return.** Both need very unlucky timing, and neither has been seen
+  outside a test. The memory layout has not changed. Rebuild every program that
+  uses the queue.
+  - On any processor: a process held up inside its call while the queue's very
+    first freed node was being given back could later link its node into the
+    middle of the items. This is fixed for queues created by this version.
+  - On ARM64 before ARMv8.4 (Graviton2, for example): a process that finished
+    another's half done step, when freeing a node or raising an event, could
+    record the end of that list with an out of date number.
+
 ## 0.21.3 (2026-12-25)
 
 - **Correction to 0.21.2: more ARM64 programs were affected than its notes

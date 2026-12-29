@@ -140,6 +140,30 @@ static void test_alloc_idx_slots(void)
     shm_unlink("basetest");
 }
 
+// a process that read the free list's tail when the object was new must not be
+// able to link a node to the first spare node once that is used again
+static void test_first_spare_node(void)
+{
+    shr_base_s *base = NULL;
+    shm_unlink("basetest");
+    assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
+    init_data_allocator(base, BASE);
+    long *array = base->current->array;
+    DWORD tail = { .low = array[FREE_TAIL], .high = array[FREE_TL_CNT] };
+    long first = tail.low;
+    view_s late = alloc_idx_slots(base);
+    view_s view = alloc_idx_slots(base);
+    assert(late.slot > 0 && view.slot > 0);
+    add_end(base, view.slot, FREE_TAIL);
+    view = alloc_idx_slots(base);
+    assert(view.slot == first);
+    array[first] = first;       // add_end is between its two stores
+    DWORD after = { .low = late.slot, .high = 1000 };
+    assert(!DWCAS((DWORD*) &array[first], &tail, after));
+    assert(array[first] == first);
+    shm_unlink("basetest");
+}
+
 static void test_free_data_array4(long *array)
 {
     sh_status_e status;
@@ -308,6 +332,7 @@ int main(void)
     test_expansion();
     test_flags();
     test_alloc_idx_slots();
+    test_first_spare_node();
     test_free_data_slots();
     test_first_fit_allocation();
     test_large_data_allocation();

@@ -177,7 +177,7 @@ The shared memory begins with a fixed header:
 | 7 | `COUNT` | Item count (maps and skiplists; a queue derives it from its list) |
 | 8 | `BUFFER` | Max buffer size needed |
 | 9 | `FLAGS` | Configuration flags |
-| 10 | `ID_CNTR` | Unique ID/generation counter |
+| 10 | `ID_CNTR` | Unique ID/generation counter, from 1: 0 is what a cleared node holds |
 | 11 | `SPARE` | Reserved |
 | 12 | `FREE_TAIL` | Free list tail pointer |
 | 13 | `FREE_TL_CNT` | Free list tail generation counter |

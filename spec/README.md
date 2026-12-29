@@ -421,6 +421,51 @@ Not modelled: COUNT and LEVEL (the choice of `lifo_add` is fixed per
 configuration), events, timestamps, extents, and the intermediate writes of
 the seeded past (leaving them out only removes values a load could return).
 
+### What the tails of the node lists may name
+
+`node_lists_wm.qnt` models only the lists of nodes: `add_end`, and
+`realloc_pooled_mem` with `remove_front`, on the spare nodes ("F") and one
+other list ("Q", the items or the events).  `queue_reuse_wm.qnt` has the same
+steps but stores a node's slot and number in one step, numbers from 1, and
+has no invariant about the tail.  Two faults in 0.21.3 and earlier hid
+behind that, found while proving the Rust version of these lists:
+
+- **The first spare node had the number 0** (`FIRST = 0`), which is also
+  what a cleared node holds.  Used again, the node is cleared and then gets
+  its slot and its number in two stores.  Between them it is once more
+  (node, 0), what the tail of the free list named at the start, and the
+  `DWCAS` of a process that read the tail then succeeds: its node is linked
+  after one that is about to join another list.  It is lost to the free list
+  (`kept`), and the next add to the other list moves that tail on with a
+  number that is not its node's.  This needs no weak memory: it can happen on
+  x86_64.  `ID_CNTR` now starts at 1.
+- **`add_end` moved a tail on with one plain 16 byte load** of the slot and
+  number after it (`HELP_OR = false`).  Before ARMv8.4 that is two loads, and
+  the tail could get the new slot with the old number (`tailRight`).  Nothing
+  that expects the one or the other then succeeds, and every later `add_end`
+  spins.  It now uses two `ALOAD`s, slot first, as `help_tail` does.
+
+`safety`: no bad node, a tail that names the last node has its number
+(`tailRight`), no node is on both lists (`apart`), and every node added is on
+its list unless it was taken off again (`kept`).
+
+```bash
+quint verify node_lists_wm.qnt --main nlw_help --backend tlc --invariant safety
+```
+
+| module             | processes                      | states | result |
+|--------------------|--------------------------------|--------|--------|
+| `nlw_first_before` | free; free and reuse           | 407k   | fails: `kept` |
+| `nlw_first`        | the same, numbers from 1       | 4.63M  | passes |
+| `nlw_help_before`  | 2 add to one list              | 12k    | fails: `tailRight` |
+| `nlw_help`         | the same, ordered loads        | 61k    | passes |
+| `nlw_help_3p`      | 3 add to one list              |        | no violation in 20,000 random runs |
+| `nlw_both`         | 2, each free and reuse         |        | no violation in 20,000 random runs |
+| `nlw_3p`           | free; free; reuse              |        | no violation in 20,000 random runs |
+
+The witnesses `neverReused` (`nlw_first`) and `neverHelping` (`nlw_help`) are
+violated, so the first node is used again and tails are moved on.
+
 ### Reading the head item under weak memory
 
 `queue_head_wm.qnt` models `shr_q_head`: reading the added time and unique
