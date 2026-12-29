@@ -7,6 +7,8 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.6 (2026-12-29)
+
 Rebuild programs that use the three functions below. The memory layout has not
 changed, so existing queues still work. Maps and skiplists are not affected.
 
