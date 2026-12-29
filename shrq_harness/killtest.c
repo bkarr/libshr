@@ -18,6 +18,11 @@
        queue, which finishes that add's work. The remove must not say the queue
        is empty.
 
+       And a shr_q_head against another process that, after every LOOK_STRIDE
+       instructions of it, adds an item to the item queue and then removes the
+       only one on the stack. The queue is never empty, and shr_q_head must not
+       say that it is.
+
     2. Processes that add and remove, most of them asleep on a full or an empty
        queue, are killed with SIGKILL at random and replaced. Items must keep
        moving, none may be delivered twice, no more may be missing than readers
@@ -26,6 +31,8 @@
     Prints PASSED or FAILED, and exits non-zero on failure. Part 1 is left out
     where a call cannot be single-stepped (an atomic operation made of a
     load-exclusive and store-exclusive pair never completes).
+
+    Link with -Wl,--wrap=clock_gettime (see __wrap_clock_gettime).
 */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -38,6 +45,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,9 +58,23 @@
 #define CREATE_STRIDE 13    // a create is several times longer than an add
 #define LOOK_STRIDE 3       // the fault this looks for was 16 instructions wide
 
-typedef enum { ADD, REMOVE, EVENT } op_e;
+typedef enum { ADD, REMOVE, EVENT, HEAD } op_e;
 
 static char name[ 64 ];
+
+
+/*
+    the clock, read with a system call by all of this program, libshr too
+
+    The kernel's code to read it in the process itself (the vdso) starts again
+    if the clock ticks meanwhile. On a busy machine, where one step of a call
+    can take longer than a tick, a call that is stepped never got out of it, and
+    the item it was to add was reported as one that a remove did not find.
+*/
+int __wrap_clock_gettime( clockid_t id, struct timespec *ts ) {
+
+    return syscall( SYS_clock_gettime, id, ts );
+}
 
 
 static bool take( shr_q_s *q, long *value ) {
@@ -266,9 +288,16 @@ static pid_t start_call( shr_q_s *q, op_e op ) {
 
     void *buffer = malloc( 256 );
     size_t size = 256;
-    long v = 1;
+    long v = 1, id;
+    struct timespec added;
     ptrace( PTRACE_TRACEME, 0, NULL, NULL );
     raise( SIGSTOP );
+
+    if ( op == HEAD ) {
+
+        _exit( shr_q_head( q, &added, &id ) );
+    }
+
     _exit( op == REMOVE ? shr_q_remove( q, &buffer, &size ).status :
                           shr_q_add( q, &v, sizeof(v) ) );
 }
@@ -348,12 +377,64 @@ static int remove_beside_add( long n, bool *ended ) {
 }
 
 
-static bool every_look( const char *what ) {
+/*
+    a shr_q_head of a queue with one item, on the stack, and after n instructions
+    of it an add to the item queue and a remove, which takes the one on the stack
+
+    returns what shr_q_head returned, or -1 if it cannot be stepped; *ended is
+    true if it ended first
+*/
+static int head_beside_move( long n, bool *ended ) {
+
+    struct timespec old = { 0, 1 };
+    long v = 3, got = 0;
+    int status = 0, result = -1;
+    shr_q_s *q = new_queue( ADD, true );        // 1 on the queue, 2 on the stack
+    shr_q_clean( q, &old );                     // only looks at the queue
+    pid_t looker = start_call( q, HEAD );
+    *ended = false;
+
+    for ( long i = 0; i < n && !*ended; i++ ) {
+
+        *ended = !step( looker, &status );
+    }
+
+    if ( !*ended && n < MAX_STEPS ) {
+
+        shr_q_level( q, ROOM );                 // the next one on the queue
+
+        if ( shr_q_add( q, &v, sizeof(v) ) != SH_OK || !take( q, &got ) ||
+             got != 2 || shr_q_count( q ) != 1 ) {
+
+            printf( "the item was not moved\n" );
+            exit( 2 );
+        }
+
+        ptrace( PTRACE_CONT, looker, NULL, NULL );
+        waitpid( looker, &status, 0 );
+    }
+
+    if ( WIFEXITED( status ) ) {
+
+        result = WEXITSTATUS( status );
+
+    } else {
+
+        kill( looker, SIGKILL );
+        waitpid( looker, NULL, 0 );
+    }
+
+    shr_q_destroy( &q );
+    return result;
+}
+
+
+static bool every_look( const char *what, int (*call)( long, bool* ) ) {
 
     long bad = 0, first = 0, n = 0;
     bool ended = false;
 
-    if ( remove_beside_add( MAX_STEPS, &ended ) < 0 ) {
+    if ( call( MAX_STEPS, &ended ) < 0 ) {
 
         printf( "%-12s cannot be single-stepped here, left out\n", what );
         return true;
@@ -363,7 +444,7 @@ static bool every_look( const char *what ) {
 
         n += LOOK_STRIDE;
 
-        if ( remove_beside_add( n, &ended ) != SH_OK && bad++ == 0 ) {
+        if ( call( n, &ended ) != SH_OK && bad++ == 0 ) {
 
             first = n;
         }
@@ -371,12 +452,12 @@ static bool every_look( const char *what ) {
 
     if ( bad ) {
 
-        printf( "%-12s another looks at each of %ld points: %ld times no item, "
+        printf( "%-12s another acts at each of %ld points: %ld times no item, "
                 "the first after %ld instructions\n", what, n / LOOK_STRIDE, bad, first );
 
     } else {
 
-        printf( "%-12s another looks at each of %ld points: ok\n", what, n / LOOK_STRIDE );
+        printf( "%-12s another acts at each of %ld points: ok\n", what, n / LOOK_STRIDE );
     }
 
     return bad == 0;
@@ -598,7 +679,8 @@ static pid_t start_every_step( int i, const char *what, op_e op, bool lifo,
 
     if ( kind == 'l' ) {
 
-        _exit( every_look( what ) ? 0 : 1 );
+        _exit( every_look( what, op == HEAD ? head_beside_move :
+                                              remove_beside_add ) ? 0 : 1 );
     }
 
     if ( kind ) {
@@ -804,10 +886,11 @@ int main( int argc, char **argv ) {
         start_every_step( 5, "create queue", ADD, false, 'q' ),
         start_every_step( 6, "create map", ADD, false, 'm' ),
         start_every_step( 7, "create slist", ADD, false, 's' ),
-        start_every_step( 8, "remove, add", REMOVE, false, 'l' )
+        start_every_step( 8, "remove, add", REMOVE, false, 'l' ),
+        start_every_step( 9, "head, move", HEAD, false, 'l' )
     };
 
-    for ( int i = 0; i < 9; i++ ) {
+    for ( int i = 0; i < (int) ( sizeof(pids) / sizeof(pids[ 0 ]) ); i++ ) {
 
         int status = 0;
         waitpid( pids[ i ], &status, 0 );

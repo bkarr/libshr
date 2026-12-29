@@ -7,6 +7,22 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+Rebuild programs that use the three functions below. The memory layout has not
+changed, so existing queues still work. Maps and skiplists are not affected.
+
+- **Fixed: `shr_q_exceeds_idle_time` could say yes up to a second too early.**
+  With a limit of 1.5 seconds it could return true after 1.0. It compared the
+  seconds of the two times before their nanoseconds; and an add at that moment
+  could also make it use the seconds of one add with the nanoseconds of another.
+- **Fixed: `shr_q_head` could say a queue was empty when it never was**, in
+  adaptive LIFO mode: if an item was added to the queue just after it had looked
+  there, and the last one then left the stack before it looked there.
+- **Fixed: `shr_q_subscribe( q, SQ_EVNT_ALL )` did nothing if any one event was
+  subscribed already.** It returned `SH_OK` all the same. Now it subscribes the
+  rest too. A program that monitors a queue can get events it did not get before.
+- `shrq_killtest` no longer fails now and then on a busy machine, where it
+  could report an item that a remove did not find although nothing was wrong.
+
 ## 0.21.5 (2026-12-29)
 
 Rebuild every program that uses the queue. The memory layout has not changed, so

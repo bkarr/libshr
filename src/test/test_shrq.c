@@ -748,9 +748,65 @@ static void test_subscription(void)
     assert(shr_q_is_subscribed(q, SQ_EVNT_TIME));
     assert(shr_q_unsubscribe(q, SQ_EVNT_TIME) == SH_OK);
     assert(!shr_q_is_subscribed(q, SQ_EVNT_TIME));
+    // all of them, also if there is one already
+    assert(shr_q_subscribe(q, SQ_EVNT_LIMIT) == SH_OK);
+    assert(shr_q_subscribe(q, SQ_EVNT_ALL) == SH_OK);
+    assert(shr_q_is_subscribed(q, SQ_EVNT_INIT));
+    assert(shr_q_is_subscribed(q, SQ_EVNT_LIMIT));
+    assert(shr_q_is_subscribed(q, SQ_EVNT_EMPTY));
+    assert(shr_q_is_subscribed(q, SQ_EVNT_NONEMPTY));
+    assert(shr_q_is_subscribed(q, SQ_EVNT_LEVEL));
+    assert(shr_q_is_subscribed(q, SQ_EVNT_TIME));
     status = shr_q_destroy(&q);
     assert(status == SH_OK);
     assert(q == NULL);
+}
+
+
+static double seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+
+// true once the limit has passed since the last add, and not before
+static void test_idle_time(void)
+{
+    shr_q_s *q = NULL;
+    struct timespec nap = {0, 2000000};
+
+    shm_unlink("testq");
+    assert(shr_q_create(&q, "testq", 0, SQ_READWRITE) == SH_OK);
+    assert(!shr_q_exceeds_idle_time(NULL, 0, 0));
+
+    // twice, so that the seconds change after one add and before the limit
+    // whatever the time is
+    for (int i = 0; i < 2; i++) {
+        while (seconds() - (long) seconds() < 0.45 * (i + 1)) {
+            nanosleep(&nap, NULL);
+        }
+        double before = seconds();
+        assert(shr_q_add(q, "x", 1) == SH_OK);
+        double after = seconds();
+        assert(shr_q_exceeds_idle_time(q, 0, 0));
+        assert(!shr_q_exceeds_idle_time(q, 100, 0));
+        bool exceeded = false;
+        while (!exceeded) {
+            double start = seconds();
+            exceeded = shr_q_exceeds_idle_time(q, 0, 700000000);
+            double end = seconds();
+            // a microsecond for the rounding of a double
+            assert(!exceeded || end - before >= 0.7 - 1e-6);
+            assert(exceeded || start - after <= 0.7 + 1e-6);
+            nanosleep(&nap, NULL);
+        }
+        // nanoseconds may be more than a second
+        exceeded = shr_q_exceeds_idle_time(q, 0, 1900000000);
+        assert(!exceeded || seconds() - before >= 1.9 - 1e-6);
+    }
+    assert(shr_q_destroy(&q) == SH_OK);
 }
 
 
@@ -1518,6 +1574,7 @@ int main(void)
         Test behaviors
     */
     test_subscription();
+    test_idle_time();
     test_empty_queue();
     test_single_item_queue();
     test_multi_item_queue();

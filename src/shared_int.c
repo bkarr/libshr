@@ -997,12 +997,12 @@ static inline view_s insure_fit(
 
     effect:
 
-    loops until indicator bit are set to true in array[FLAGS]
+    loops until all indicator bits are set to true in array[FLAGS]
 
     returns true if able to set, otherwise, false
 
-    Note:  a false return does not mean bit was not set, only that
-    the calling process was not the one to set it
+    Note:  a false return does not mean bits were not set, only that
+    the calling process did not set any of them
 */
 extern bool set_flag(
 
@@ -1016,7 +1016,7 @@ extern bool set_flag(
 
     long prev = array[ FLAGS ];
 
-    while ( !( prev & indicator ) ) {
+    while ( ( prev & indicator ) != indicator ) {
 
         if ( CAS( &array[ FLAGS ], &prev, prev | indicator ) ) {
 

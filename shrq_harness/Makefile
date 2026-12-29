@@ -22,7 +22,7 @@ main: main.c
 	@$(CC) $< $(CFLAGS) -o $(EXE) $(LIB)
 
 killtest: killtest.c
-	@$(CC) $< $(CFLAGS) -o $(KILL) $(LIB)
+	@$(CC) $< $(CFLAGS) -Wl,--wrap=clock_gettime -o $(KILL) $(LIB)
 
 clean:
 	@rm -f $(EXE) $(KILL)

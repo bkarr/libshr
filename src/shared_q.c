@@ -3097,7 +3097,7 @@ extern bool shr_q_exceeds_idle_time(
 
     shr_q_s *q,                 // pointer to queue struct -- not NULL
     time_t lim_secs,            // time limit in seconds
-    long lim_nsecs              // time limie in nanoseconds
+    long lim_nsecs              // time limit in nanoseconds
 
 )   {
 
@@ -3108,37 +3108,29 @@ extern bool shr_q_exceeds_idle_time(
 
     guard_q_memory( q );
 
-    extent_s *extent = q->current;
-    long *array = extent->array;
-    struct timespec curr_time;
-    (void) clock_gettime( CLOCK_REALTIME, &curr_time );
+    long *array = q->current->array;
+    struct timespec last;
 
-    if ( curr_time.tv_sec - array[ TS_SEC ] > lim_secs ) {
+    do {
 
-        unguard_q_memory( q );
-        return true;
-    }
+        // both words of one add: the seconds of one and the nanoseconds of the
+        // next can be a second off
+        last.tv_sec = ALOAD( &array[ TS_SEC ] );
+        last.tv_nsec = ALOAD( &array[ TS_NSEC ] );
 
-    if ( curr_time.tv_sec - array[ TS_SEC ] < lim_secs ) {
-
-        unguard_q_memory( q );
-        return false;
-    }
-
-    if ( curr_time.tv_nsec - array[ TS_NSEC ] > lim_nsecs ) {
-
-        unguard_q_memory( q );
-        return true;
-    }
-
-    if ( curr_time.tv_nsec - array[ TS_NSEC ] < lim_nsecs ) {
-
-        unguard_q_memory( q );
-        return false;
-    }
+    } while ( ALOAD( &array[ TS_SEC ] ) != last.tv_sec );
 
     unguard_q_memory( q );
-    return true;
+
+    struct timespec limit = {
+        .tv_sec = lim_secs + lim_nsecs / 1000000000,
+        .tv_nsec = lim_nsecs % 1000000000
+    };
+    struct timespec curr_time;
+    struct timespec idle;
+    (void) clock_gettime( CLOCK_REALTIME, &curr_time );
+    timespecsub( &curr_time, &last, &idle );
+    return timespeccmp( &idle, &limit, >= );
 }
 
 
@@ -3469,6 +3461,15 @@ extern sh_status_e shr_q_head(
         if ( found == 0 ) {
 
             found = read_first_item( q, STACK_HEAD, STACK_HD_CNT, true, &ts, &uid );
+
+            // an item may have been added to the item queue since the first
+            // look, and the last one have left the stack before the second:
+            // look again, unless both were empty at one moment (spec/
+            // queue_head_empty_wm.qnt, qhe_two_looks)
+            if ( found == 0 && !confirmed_empty( q ) ) {
+
+                found = -1;
+            }
         }
 
     } while ( found < 0 );

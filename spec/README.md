@@ -500,6 +500,29 @@ The adaptive LIFO stack's path in the C reads `STACK_HD_CNT` and
 `STACK_HEAD` the same way and is not modelled separately.  The time and id
 are one word here; the C reads three, all validated by the same re-read.
 
+`queue_head_empty_wm.qnt` is about the other answer, "empty".  `shr_q_head` looks
+at the item queue and then at the adaptive LIFO stack.  Up to 0.21.5 two empty
+looks were believed, but an item can be added to the queue after the first,
+and the last one leave the stack before the second.  Now `confirmed_empty`,
+which a remove uses, has to agree: the stack is empty, then the queue, and
+`STACK_HD_CNT` has not changed.  In the model the others add, push and remove
+at will but never take the last item, so any "empty" is wrong.
+
+```bash
+quint verify queue_head_empty_wm.qnt --main qhe_stack --backend tlc --invariant safety
+```
+
+| module           | others x calls | the first item is on | states | result |
+|------------------|----------------|----------------------|--------|--------|
+| `qhe_stack`      | 1 x 6          | the stack            | 288k   | passes |
+| `qhe_queue`      | 1 x 6          | the queue            | 58k    | passes |
+| `qhe_two`        | 2 x 2          | the stack            | 246k   | passes |
+| `qhe_two_looks`  | 1 x 4          | the stack            |        | fails: the code up to 0.21.5 |
+| `qhe_no_recheck` | 1 x 4          | the stack            |        | fails: `STACK_HD_CNT` not read again |
+
+The witnesses `neverItem`, `neverStale`, `neverConfirms` and `neverHelps` are violated
+in `qhe_stack`, and `neverEmpty` in `qhe_nothing`, an empty queue left alone.
+
 ## A process killed inside a queue call
 
 `queue_crash.qnt` lets a process die between any two steps of an add or a
@@ -1762,6 +1785,6 @@ sequentially consistent and cannot show it.
 - events, signals (except the arrival signal, in `queue_signal.qnt` and
   `queue_signal_wm.qnt`), timestamps, CoDel / expiry discard, vectors
 - weak memory ordering, except in `weak_mem.qnt`, `shared_map_wm.qnt`,
-  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt`, `queue_crash_wm.qnt`, `queue_signal_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
+  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt`, `queue_head_empty_wm.qnt`, `queue_crash_wm.qnt`, `queue_signal_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
   `extent.qnt` and the others are sequentially consistent
 - liveness (lock-freedom), except in the skiplist models (`progress`); elsewhere only safety invariants are checked
