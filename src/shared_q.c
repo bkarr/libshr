@@ -124,7 +124,7 @@ enum shr_q_disp
     LEVEL,                          // queue depth event level
     MAX_DEPTH,                      // queue max depth limit
     EVNT_SEM,                       // event semaphore
-    PRODS = (EVNT_SEM + 4),         // count of shr_q_prod calls
+    PRODS = (EVNT_SEM + 4),         // count of shr_q_prod calls, only goes up
     AVAIL,                          // next avail free slot
     HDR_END = (AVAIL + 13),         // end of queue header
 
@@ -603,7 +603,8 @@ static void update_empty_timestamp(
         carries the depth of the stack from it down
     C2  an add tests its number against HEAD_CNT before it links
     C3  a remove looks at the list to see if there is an item, moves on a TAIL
-        left a node behind, and believes "empty" only if HEAD has not moved
+        left a node behind, and believes "empty" only if HEAD's own node was
+        the last one and HEAD has not moved (list_is_empty)
     C4  semaphores only wake sleepers. A call takes a token if there is one,
         BEFORE it looks at the list, and looks whether it got one or not
     C5  a sleeper looks again every RECHECK_SEC, as whoever should have woken
@@ -615,9 +616,11 @@ static void update_empty_timestamp(
 /*
     help_tail -- move a tail on if it is a node behind the end of its list
 
-    returns true if it was behind
+    returns the slot of the last node, or 0 if the tail was behind or has moved
+    on. The tail may not be where the caller saw it last, so a caller that
+    cares must compare the slot returned with its own
 */
-static bool help_tail(
+static long help_tail(
 
     shr_q_s *q,         // pointer to queue, not NULL
     long tail           // tail slot of list
@@ -636,11 +639,42 @@ static bool help_tail(
     if ( after.low == before.low || (long) after.low < HDR_END ) {
 
         // at the end, or no longer the last node: the tail has moved on
-        return after.low != before.low;
+        return ( after.low == before.low ) ? last : 0;
     }
 
     (void) DWCAS( (DWORD*) &array[ tail ], &before, after );
-    return true;
+    return 0;
+}
+
+
+/*
+    list_is_empty -- was the node that a head named the last of its list (C3)
+
+    The node looked behind must be that very node: if an add has moved the tail
+    on since the caller compared the two, the end of the list is an item (spec/
+    queue_crash.qnt, new_other_node). And the head must not have moved: its
+    node may have been removed, reused, and be the last of a list that is not
+    empty (new_no_recheck). Each read is at least as new as the one before.
+
+    returns true if empty, otherwise, false: look again
+*/
+static bool list_is_empty(
+
+    shr_q_s *q,         // pointer to queue, not NULL
+    long first,         // head slot of list, its counter in the next
+    long tail,          // tail slot of list
+    long head,          // head as read, after the counter
+    long gen            // counter as read
+
+)   {
+
+    if ( help_tail( q, tail ) != head ) {
+
+        return false;
+    }
+
+    ORDER_READS();
+    return ALOAD( &q->current->array[ first + 1 ] ) == gen;
 }
 
 
@@ -1530,8 +1564,7 @@ static void post_process_deq(
     on a weakly ordered CPU (ARM) may be of different ages. Here each read is
     at least as new as the one before, a TAIL that a dead writer left one node
     behind is moved on, and HEAD_CNT and STACK_HD_CNT must not have changed at
-    the end: the node HEAD named may have been removed, reused, and be the last
-    node of a queue that is not empty (spec/queue_crash.qnt, new_no_recheck).
+    the end.
 
     returns true if queue is empty, otherwise, false
 */
@@ -1555,13 +1588,7 @@ static bool confirmed_empty(
     long head = ALOAD( &array[ HEAD ] );
     ORDER_READS();
 
-    if ( head != ALOAD( &array[ TAIL ] ) || help_tail( q, TAIL ) ) {
-
-        return false;
-    }
-
-    ORDER_READS();
-    return ALOAD( &array[ HEAD_CNT ] ) == gen &&
+    return list_is_empty( q, HEAD, TAIL, head, gen ) &&
            ALOAD( &array[ STACK_HD_CNT ] ) == stack_cnt;
 }
 
@@ -1663,14 +1690,7 @@ static sq_event_e take_event(
 
         if ( head == ALOAD( &array[ EVENT_TAIL ] ) ) {
 
-            if ( help_tail( q, EVENT_TAIL ) ) {
-
-                continue;
-            }
-
-            ORDER_READS();
-
-            if ( ALOAD( &array[ EVENT_HD_CNT ] ) == gen ) {
+            if ( list_is_empty( q, EVENT_HEAD, EVENT_TAIL, head, gen ) ) {
 
                 return SQ_EVNT_NONE;
             }
@@ -1961,14 +1981,7 @@ static int read_first_item(
 
         if ( top == ALOAD( &array[ TAIL ] ) ) {
 
-            if ( help_tail( q, TAIL ) ) {
-
-                return -1;
-            }
-
-            // empty only if top was still the head (C3)
-            ORDER_READS();
-            return ALOAD( &array[ counter ] ) == gen ? 0 : -1;
+            return list_is_empty( q, first, TAIL, top, gen ) ? 0 : -1;
         }
 
         // the node after the dummy holds the first item
@@ -2137,6 +2150,12 @@ static sh_status_e add_item(
 
 /*
     remove_item -- body of every remove
+
+    A remove that waits stops waiting when shr_q_prod is called during it: when
+    PRODS is no longer what it was at the start (rules P1-P3 in
+    spec/queue_prod.qnt). PRODS never goes down, so its value alone says nothing.
+    It is read before the call is counted in CALL_BLOCKS, so that a prod by
+    whoever found this call in shr_q_call_count is never missed.
 */
 static sq_item_s remove_item(
 
@@ -2157,6 +2176,7 @@ static sq_item_s remove_item(
     }
 
     guard_q_memory( q );
+    long prods = ALOAD( &q->current->array[ PRODS ] );
 
     if ( wait ) {
 
@@ -2204,7 +2224,7 @@ static sq_item_s remove_item(
             break;
         }
 
-        if ( ALOAD( &q->current->array[ PRODS ] ) != 0 ) {
+        if ( ALOAD( &q->current->array[ PRODS ] ) != prods ) {
 
             deq_release_gate( q );  // release the next one too
             break;
@@ -3304,7 +3324,7 @@ extern sh_status_e shr_q_clean(
 
         if ( head == array[ TAIL ] ) {
 
-            if ( help_tail( q, TAIL ) ) {
+            if ( !list_is_empty( q, HEAD, TAIL, head, gen ) ) {
 
                 if ( token ) {
 
@@ -3704,6 +3724,10 @@ extern bool shr_q_is_subscribed(
 /*
     shr_q_prod -- activates at least one blocked caller if there are blocked
     remove calls
+
+    Every remove call that is blocked now returns SH_ERR_EMPTY, unless it finds
+    an item. Each one releases the next; one that misses its turn returns
+    within RECHECK_SEC. Calls made after this one block as usual.
 
     returns sh_status_e:
 

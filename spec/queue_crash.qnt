@@ -18,7 +18,9 @@
 //       an item, and moves on a TAIL that a dead writer left one node behind.
 //       "Empty" is believed only if (HEAD, HEAD_CNT) is unchanged after it:
 //       the node HEAD named may have been removed, reused and be the last
-//       node of a queue that is not empty
+//       node of a queue that is not empty.  And it must be that node that is
+//       the last: TAIL is read again to look behind it, and if it has been
+//       moved on by then (SAME) it names an item
 //   C4  the semaphores only wake sleepers.  A call takes a token if there is
 //       one and then looks at the list whether it got one or not; a woken
 //       process looks again.  The token must be taken before the look: taken
@@ -42,12 +44,13 @@ module queue_crash {
   const TIMER: bool           // C5
   const HELP: bool            // C3, second half
   const RECHECK: bool         // C3, last part
+  const SAME: bool            // C3: a TAIL that is no longer HEAD's node is not "empty"
   const LATE: bool            // C4 broken: token taken after the list operation
 
   type Node = { next: int, gen: int, value: int, seq: int }
   type DW = { lo: int, hi: int }
   type Proc = { pc: str, slot: int, ref: int, gen: int, nxt: int, data: int,
-                seq: int, sent: int, woken: bool }
+                seq: int, sent: int, woken: bool, last: int, lgen: int }
   type State = {
     nodes: int -> Node, head: DW, tail: DW, free: Set[int], id: int,
     count: int, deqSem: int, enqSem: int, procs: int -> Proc,
@@ -57,7 +60,7 @@ module queue_crash {
 
   pure val PIDS = 0.to(NP + NC - 1)
   pure val IDLE: Proc = { pc: "", slot: 0, ref: 0, gen: 0, nxt: 0, data: 0,
-                          seq: 0, sent: 0, woken: false }
+                          seq: 0, sent: 0, woken: false, last: 0, lgen: 0 }
   pure def itemId(p: int, k: int): int = (p + 1) * 100 + k
 
   pure def upd(s: State, p: int, m: Proc): State = { ...s, procs: s.procs.set(p, m) }
@@ -144,22 +147,26 @@ module queue_crash {
     else if (pc == "R0") { ...s, deqSem: s.deqSem - 1 }.upd(p, { ...me, pc: "r1" })
     else if (pc == "r0")   // C4: sem_trywait
       { ...s, deqSem: if (s.deqSem > 0) s.deqSem - 1 else 0 }.upd(p, { ...me, pc: "r1" })
-    else if (pc == "r1") s.upd(p, { ...me, pc: "r2", ref: s.head.lo, gen: s.head.hi })
+    // seq is a ghost here: the least depth seen while HEAD was this
+    else if (pc == "r1")
+      s.upd(p, { ...me, pc: "r2", ref: s.head.lo, gen: s.head.hi, seq: depth(s), last: 0, lgen: 0 })
     else if (pc == "r2")
       if (me.ref == s.tail.lo)
-        s.upd(p, { ...me, pc: if (not(FIXED)) "rE" else if (HELP) "t1" else "t5", seq: depth(s) })
+        s.upd(p, { ...me, pc: if (not(FIXED)) "rE" else if (HELP) "t1" else "t5" })
       else s.upd(p, { ...me, pc: "r3" })
-    else if (pc == "t1")   // C3: HEAD == TAIL; is a node linked behind it?
-      s.upd(p, { ...me, pc: if (rn.next == me.ref) "t5" else "t2", seq: depth(s) })
-    else if (pc == "t5")   // C3: has HEAD moved?  seq is a ghost here: the true depth
+    else if (pc == "t1")   // C3: HEAD == TAIL.  help_tail reads TAIL again
+      s.upd(p, { ...me, last: s.tail.lo, lgen: s.tail.hi,
+                 pc: if (SAME and s.tail.lo != me.ref) "r1" else "t3" })
+    else if (pc == "t3") { // is a node linked behind it?
+      val n = s.nodes.get(me.last)
+      s.upd(p, { ...me, nxt: n.next, data: n.gen, seq: if (depth(s) < me.seq) depth(s) else me.seq,
+                 pc: if (n.next == me.last) "t5" else if (n.next == 0) "r1" else "t4" })
+    }
+    else if (pc == "t5")   // C3: has HEAD moved?
       if (RECHECK and s.head != { lo: me.ref, hi: me.gen }) s.upd(p, { ...me, pc: "r1" })
       else { ...s, bad: s.bad or me.seq > 0 }.upd(p, { ...me, pc: "rE" })
-    else if (pc == "t2")   // as h1, but the tail's gen is not known yet
-      s.upd(p, { ...me, pc: "t3", ref: s.tail.lo, gen: s.tail.hi })
-    else if (pc == "t3")
-      s.upd(p, { ...me, nxt: rn.next, data: rn.gen, pc: if (rn.next == me.ref) "r1" else "t4" })
     else if (pc == "t4")
-      { ...s, tail: if (s.tail == { lo: me.ref, hi: me.gen }) { lo: me.nxt, hi: me.data }
+      { ...s, tail: if (s.tail == { lo: me.last, hi: me.lgen }) { lo: me.nxt, hi: me.data }
                     else s.tail }.upd(p, { ...me, pc: "r1" })
     else if (pc == "rE")   // found nothing
       if (FIXED) s.upd(p, { ...me, pc: "rz", woken: false })
@@ -256,48 +263,52 @@ module queue_crash {
 // ---- today's protocol ----
 module old_nocrash {
   import queue_crash(NP = 2, NC = 2, ITEMS = 1, NODES = 6, MAXDEPTH = 2,
-    CRASHABLE = Set(), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false, SAME = true).* }
 module old_writer_dies {
   import queue_crash(NP = 2, NC = 1, ITEMS = 1, NODES = 5, MAXDEPTH = 2,
-    CRASHABLE = Set(0), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(0), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false, SAME = true).* }
 module old_reader_dies {
   import queue_crash(NP = 1, NC = 2, ITEMS = 2, NODES = 5, MAXDEPTH = 2,
-    CRASHABLE = Set(1), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(1), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false, SAME = true).* }
 module old_room {
   import queue_crash(NP = 2, NC = 1, ITEMS = 1, NODES = 5, MAXDEPTH = 1,
-    CRASHABLE = Set(0), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(0), FIXED = false, TIMER = false, HELP = false, RECHECK = true, LATE = false, SAME = true).* }
 
 // ---- the candidate; no timer without a crash, so a lost wake-up shows ----
 module new_nocrash {
   import queue_crash(NP = 2, NC = 2, ITEMS = 1, NODES = 5, MAXDEPTH = 1,
-    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false, SAME = true).* }
 module new_nocrash_reuse {
   import queue_crash(NP = 2, NC = 1, ITEMS = 2, NODES = 4, MAXDEPTH = 1,
-    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false, SAME = true).* }
 module new_writer_dies {
   import queue_crash(NP = 2, NC = 1, ITEMS = 2, NODES = 5, MAXDEPTH = 1,
-    CRASHABLE = Set(0), FIXED = true, TIMER = true, HELP = true, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(0), FIXED = true, TIMER = true, HELP = true, RECHECK = true, LATE = false, SAME = true).* }
 module new_reader_dies {
   import queue_crash(NP = 1, NC = 2, ITEMS = 3, NODES = 5, MAXDEPTH = 2,
-    CRASHABLE = Set(1), FIXED = true, TIMER = true, HELP = true, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(1), FIXED = true, TIMER = true, HELP = true, RECHECK = true, LATE = false, SAME = true).* }
 module new_both_die {
   import queue_crash(NP = 2, NC = 2, ITEMS = 1, NODES = 6, MAXDEPTH = 1,
-    CRASHABLE = Set(0, 2), FIXED = true, TIMER = true, HELP = true, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(0, 2), FIXED = true, TIMER = true, HELP = true, RECHECK = true, LATE = false, SAME = true).* }
 
 module new_nocrash_2readers {
   import queue_crash(NP = 1, NC = 2, ITEMS = 3, NODES = 4, MAXDEPTH = 2,
-    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false, SAME = true).* }
 
 // ---- one rule removed ----
 module new_no_recheck {
   import queue_crash(NP = 1, NC = 2, ITEMS = 3, NODES = 4, MAXDEPTH = 2,
-    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = false, LATE = false).* }
+    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = false, LATE = false, SAME = true).* }
 module new_no_help {
   import queue_crash(NP = 2, NC = 1, ITEMS = 1, NODES = 5, MAXDEPTH = 2,
-    CRASHABLE = Set(0), FIXED = true, TIMER = true, HELP = false, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(0), FIXED = true, TIMER = true, HELP = false, RECHECK = true, LATE = false, SAME = true).* }
 module new_no_timer {
   import queue_crash(NP = 2, NC = 1, ITEMS = 1, NODES = 5, MAXDEPTH = 2,
-    CRASHABLE = Set(0), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false).* }
+    CRASHABLE = Set(0), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false, SAME = true).* }
 module new_token_late {
   import queue_crash(NP = 2, NC = 1, ITEMS = 2, NODES = 4, MAXDEPTH = 1,
-    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = true).* }
+    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = true, SAME = true).* }
+// 0.21.4: "empty" from another node than the one HEAD named
+module new_other_node {
+  import queue_crash(NP = 1, NC = 1, ITEMS = 1, NODES = 3, MAXDEPTH = 2,
+    CRASHABLE = Set(), FIXED = true, TIMER = false, HELP = true, RECHECK = true, LATE = false, SAME = false).* }

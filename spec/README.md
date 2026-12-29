@@ -515,24 +515,31 @@ crash, so a wake-up lost without one shows as a stranded item.
 `shr_q_count` is the depth at every moment, the limit is kept, no producer
 sleeps by a queue with room, and "empty" is only reported when it is true.
 
+A remove that says "empty" compares `HEAD` with `TAIL`, and then `help_tail`
+reads `TAIL` again to look behind it.  Up to 0.21.4 nothing checked that it was
+still the same node.  The model missed that until then, as it looked behind the
+node that `HEAD` had named, which the code did not.  `new_other_node` is the code
+of 0.21.4.
+
 ```bash
 quint verify queue_crash.qnt --main new_writer_dies --backend tlc --invariant safety
 ```
 
 | module                 | what                                     | states | result |
 |------------------------|------------------------------------------|--------|--------|
-| `old_nocrash`          | 0.20.1, nobody dies (`oldSafety`)        | 2.5k   | passes |
+| `old_nocrash`          | 0.20.1, nobody dies (`oldSafety`)        | 3.4k   | passes |
 | `old_writer_dies`      | 0.20.1                                   |        | fails: `noStrand`, `countRight` |
 | `old_reader_dies`      | 0.20.1                                   |        | fails: `noStrand`, `countRight` |
 | `old_room`             | 0.20.1, one place                        |        | fails: `noLostRoom` |
-| `new_nocrash`          | 2 producers, 2 consumers                 | 3.2M   | passes |
-| `new_nocrash_reuse`    | 2 producers x 2, nodes reused            | 15.1M  | passes |
-| `new_nocrash_2readers` | 1 producer x 3, 2 consumers, nodes reused | 3.7M  | passes |
-| `new_writer_dies`      | 2 producers x 2                          | 25.1M  | passes |
-| `new_reader_dies`      | 1 producer x 3, 2 consumers              | 5.5M   | passes |
-| `new_both_die`         | one of each may die                      | 6.5M   | passes |
+| `new_nocrash`          | 2 producers, 2 consumers                 | 3.4M   | passes |
+| `new_nocrash_reuse`    | 2 producers x 2, nodes reused            | 17.6M  | passes |
+| `new_nocrash_2readers` | 1 producer x 3, 2 consumers, nodes reused | 3.8M  | passes |
+| `new_writer_dies`      | 2 producers x 2                          | 29.6M  | passes |
+| `new_reader_dies`      | 1 producer x 3, 2 consumers              | 6.3M   | passes |
+| `new_both_die`         | one of each may die                      | 8.2M   | passes |
 | `new_no_help`          | without moving `TAIL` on (C3)            |        | fails: `noFalseEmpty` |
 | `new_no_recheck`       | without re-reading `HEAD_CNT` (C3)       |        | fails: `noFalseEmpty` |
+| `new_other_node`       | "empty" from a `TAIL` that has moved on (C3) |     | fails: `noFalseEmpty`, 1 producer and 1 consumer |
 | `new_token_late`       | token taken after the list operation (C4) |       | fails: `noLostRoom`, with no crash |
 | `new_no_timer`         | without C5                               |        | fails: `noStrand` |
 
@@ -549,7 +556,8 @@ the view-based ARM memory of `queue_reuse_wm.qnt`: an `ALOAD` or
 reused at once, and `shr_q_count` runs as a process of its own.
 
 `safety`: no bad node or number, no add past the limit, each remove takes the
-first item, every count is the depth at some moment during the call, nothing is
+first item, no remove says "empty" that has seen an item linked behind `HEAD`,
+every count is the depth at some moment during the call, nothing is
 left while a consumer lives, and no producer sleeps by a queue with room.  The
 witnesses `neverStale` (`qcw_s_reuse`, `qcw_s_writer_dies`, `qcw_s_count`) and
 `neverReused` (`qcw_s_reuse`, `qcw_reuse`) are violated, so old values are read
@@ -561,20 +569,47 @@ quint verify queue_crash_wm.qnt --main qcw_s_writer_dies --backend tlc --invaria
 
 | module              | what                                         | states | result |
 |---------------------|----------------------------------------------|--------|--------|
-| `qcw_s_writer_dies` | 1 producer x 2, may die; 1 consumer          | 134k   | passes |
-| `qcw_s_reader_dies` | 1 producer, 2 consumers, one may die         | 735k   | passes |
-| `qcw_s_1p2c`        | 1 producer, 2 consumers                      | 712k   | passes |
-| `qcw_s_reuse`       | 1 producer x 3, 1 consumer, room for one     | 3.1M   | passes |
-| `qcw_s_count`       | an add, a remove and a count                 | 72k    | passes |
-| `qcw_s_count_dies`  | the same, the producer may die               | 91k    | passes |
+| `qcw_s_writer_dies` | 1 producer x 2, may die; 1 consumer          | 111k   | passes |
+| `qcw_s_reader_dies` | 1 producer, 2 consumers, one may die         | 672k   | passes |
+| `qcw_s_1p2c`        | 1 producer, 2 consumers                      | 650k   | passes |
+| `qcw_s_reuse`       | 1 producer x 3, 1 consumer, room for one     | 2.5M   | passes |
+| `qcw_s_count`       | an add, a remove and a count                 | 68k    | passes |
+| `qcw_s_count_dies`  | the same, the producer may die               | 83k    | passes |
 | `qcw_count`         | 1 producer x 2, 1 consumer, a count          | >5.9M  | no violation; stopped at depth 47, 1.0M queued |
 | `qcw_writer_dies`   | 2 producers, one may die; 1 consumer         | >10.0M  | no violation; stopped at depth 47, 1.0M queued |
+| `qcw_other_node`    | "empty" from a `TAIL` that has moved on       |        | fails: "empty" by one who knows of an item |
 | `qcw_plain_count`   | plain loads for the `ALOAD`s and fences      |        | fails: a count that never was |
 | `qcw_no_validate`   | `queue_depth` without its second reads       |        | fails: a count that never was |
 
 So two producers are not checked to the end under weak memory.
+The two that were stopped were run before `SAME` was added, and not since.
 Of the larger configurations, `qcw_reuse`, `qcw_2p1c` and `qcw_reader_dies`
 have only been simulated, and `qcw_1p2c` and `qcw_count_dies` have no result.
+
+## Which waiting removes a prod ends
+
+`queue_prod.qnt` checks `shr_q_prod`, which raises `PRODS` and posts a token, and
+the removes that wait (rules P1-P3 at the top of the file).  `safety`: no wait
+ends without an item unless somebody prodded during the call; at rest, no call
+sleeps that was counted by `shr_q_call_count` before the prod, and nobody sleeps
+by an item.  `neverWaitsAfter` is violated for `prod_now`: calls do wait after a
+prod.
+
+```bash
+quint verify queue_prod.qnt --main prod_now --backend tlc --invariant safety
+```
+
+| module           | what                                                  | states | result |
+|------------------|-------------------------------------------------------|--------|--------|
+| `prod_now`       | 3 callers x 2, an add, a prod                         | 1.2M   | passes |
+| `prod_twice`     | 2 callers x 2, two adds, two prods                    | 1.7M   | passes |
+| `prod_chain`     | 3 callers, all asleep or about to be, one prod; no timer | 1.2k | passes |
+| `prod_0_21_4`    | ends whenever `PRODS` is not 0                        |        | fails: `noEarlyEnd` |
+| `prod_read_late` | `PRODS` read after the call is counted (P1)           |        | fails: `allEnded` |
+| `prod_no_pass`   | `prod_chain`, but no token for the next one (P2)      |        | fails: `allEnded` |
+| `prod_no_timer`  | without P3                                            |        | fails: `allEnded`: a later call took the token |
+
+List operations are atomic here, and memory is sequentially consistent.
 
 ## Which add tells the listener
 

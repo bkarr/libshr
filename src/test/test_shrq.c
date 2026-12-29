@@ -1433,6 +1433,54 @@ static void test_two_adds_at_once(bool lifo)
 }
 
 
+static void *prod_waiter(void *arg)
+{
+    void *buffer = NULL;
+    size_t size = 0;
+    assert(shr_q_remove_wait((shr_q_s*)arg, &buffer, &size).status == SH_ERR_EMPTY);
+    return arg;
+}
+
+
+static void test_prod(void)
+{
+    // a prod ends the calls that wait, and only those
+    pthread_t threads[3];
+    shr_q_s *q = NULL;
+    struct timespec wait = {0, 100000000};
+    struct timespec start, end;
+    void *buffer = NULL;
+    size_t size = 0;
+    long v = 7;
+    shm_unlink("testq");
+    assert(shr_q_prod(NULL) == SH_ERR_ARG);
+    assert(shr_q_create(&q, "testq", 0, SQ_READWRITE) == SH_OK);
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 3; i++) {
+            assert(pthread_create(&threads[i], NULL, prod_waiter, q) == 0);
+        }
+        while (shr_q_call_count(q) < 3) {
+            usleep(1000);
+        }
+        assert(shr_q_prod(q) == SH_OK);
+        for (int i = 0; i < 3; i++) {
+            pthread_join(threads[i], NULL);
+        }
+        assert(shr_q_call_count(q) == 0);
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        assert(shr_q_remove_timedwait(q, &buffer, &size, &wait).status == SH_ERR_EMPTY);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        timespecsub(&end, &start, &end);
+        assert(end.tv_sec > 0 || end.tv_nsec > 90000000);   // it did wait
+    }
+    assert(shr_q_add(q, &v, sizeof(v)) == SH_OK);
+    sq_item_s item = shr_q_remove_wait(q, &buffer, &size);
+    assert(item.status == SH_OK && *(long*)item.value == v);
+    free(buffer);
+    assert(shr_q_destroy(&q) == SH_OK);
+}
+
+
 int main(void)
 {
     set_signal_handlers();
@@ -1483,6 +1531,7 @@ int main(void)
     test_created_file();
     test_two_adds_at_once(false);
     test_two_adds_at_once(true);
+    test_prod();
 
     return 0;
 }

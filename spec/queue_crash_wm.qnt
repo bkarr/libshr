@@ -33,6 +33,7 @@
 //             (fifo_add, help_tail, confirmed_empty, queue_depth); false: plain
 //   VALIDATE  queue_depth reads HEAD_CNT and TAIL again
 //   HELP      confirmed_empty looks behind TAIL
+//   SAME      and takes "empty" only from the node that HEAD named
 //
 module queue_crash_wm {
 
@@ -48,6 +49,7 @@ module queue_crash_wm {
   const ACQ: bool
   const VALIDATE: bool
   const HELP: bool
+  const SAME: bool
 
   type Write = { ts: int, v: int }
   type Proc = {
@@ -111,6 +113,10 @@ module queue_crash_wm {
     val start = h.indices().filter(i => h[i].ts <= bound).fold(0, (a, i) => if (i > a) i else a)
     h.slice(start, h.length())
   }
+
+  // the next of the node that HEAD named, by the last write that me has seen
+  pure def knownNext(s: State, me: Proc): int =
+    s.mem.get(nx(me.y)).foldl(0, (a, w) => if (w.ts <= me.vrNew) w.v else a)
 
   pure def seen(me: Proc): int = LOCS.fold(me.vrNew, (a, x) => max2(a, me.coh.get(x)))
   pure def fence(me: Proc): Proc = { ...me, vrNew: seen(me) }
@@ -190,7 +196,8 @@ module queue_crash_wm {
   pure def tidy(m: Proc): Proc =
     if (m.pc == "a1") { ...clear(m, "a1"), node: m.node, g: m.g }
     else if (Set("w0", "w1", "wz", "r0", "r1", "rz", "q1", "f5", "done", "dead").contains(m.pc)) clear(m, m.pc)
-    else if (m.pc == "h1") { ...clear(m, "h1"), node: m.node, g: m.g, ret: m.ret, x: if (m.ret == "c") m.x else 0 }
+    else if (m.pc == "h1") { ...clear(m, "h1"), node: m.node, g: m.g, ret: m.ret, x: if (m.ret == "c") m.x else 0,
+      y: if (m.ret == "c") m.y else 0 }
     else if (m.pc == "c1") clear(m, "c1")
     else if (m.pc == "f4") { ...clear(m, "f4"), ref: m.ref }
     else m
@@ -269,7 +276,9 @@ module queue_crash_wm {
     else if (pc == "wz") wake(s, p, ESEM, "w1")
 
     // ================= help_tail =================
-    else if (pc == "h1") s0.upd(p, { ...me, pc: "h2", ref: v, refv: vw })
+    else if (pc == "h1")
+      s0.upd(p, if (SAME and me.ret == "c" and v != me.y) { ...me, pc: "r1" }
+                else { ...me, pc: "h2", ref: v, refv: vw })
     else if (pc == "h2") s0.upd(p, { ...me, pc: "h3", gen: v })
     else if (pc == "h3")
       if (v == me.ref) s0.upd(p, { ...nfence(me), pc: if (me.ret == "a") "a1" else "c5" })
@@ -320,7 +329,10 @@ module queue_crash_wm {
     else if (pc == "c3")
       s0.upd(p, if (v != me.y) { ...me, pc: "r1" }
                 else if (HELP) { ...me, pc: "h1", ret: "c" } else { ...nfence(me), pc: "c5" })
-    else if (pc == "c5") s0.upd(p, if (v == me.x) clear(me, "rz") else { ...me, pc: "r1" })
+    else if (pc == "c5")
+      // it must not know that a node was linked behind HEAD's
+      s0.flt(v == me.x and knownNext(s, me) != me.y, "empty, but it knew of an item")
+        .upd(p, if (v == me.x) clear(me, "rz") else { ...me, pc: "r1" })
     else if (pc == "rz") wake(s, p, DSEM, "r1")
 
     // ================= queue_depth =================
@@ -435,52 +447,56 @@ module queue_crash_wm {
 // an adder, a remover and a counter, nodes going round
 module qcw_count {
   import queue_crash_wm(NP = 1, NC = 1, NK = 1, ITEMS = 2, COUNTS = 1, NODES = 3, MAXDEPTH = 2,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 // more adds than room and than nodes: sleeps on both sides
 module qcw_reuse {
   import queue_crash_wm(NP = 1, NC = 1, NK = 0, ITEMS = 4, COUNTS = 0, NODES = 3, MAXDEPTH = 1,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_2p1c {
   import queue_crash_wm(NP = 2, NC = 1, NK = 0, ITEMS = 1, COUNTS = 0, NODES = 4, MAXDEPTH = 1,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_1p2c {
   import queue_crash_wm(NP = 1, NC = 2, NK = 0, ITEMS = 2, COUNTS = 0, NODES = 4, MAXDEPTH = 2,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_writer_dies {
   import queue_crash_wm(NP = 2, NC = 1, NK = 0, ITEMS = 1, COUNTS = 0, NODES = 5, MAXDEPTH = 2,
-    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_reader_dies {
   import queue_crash_wm(NP = 1, NC = 2, NK = 0, ITEMS = 2, COUNTS = 0, NODES = 5, MAXDEPTH = 1,
-    CRASHABLE = Set(1), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(1), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 // the counter while an adder may die, perhaps with TAIL behind
 module qcw_count_dies {
   import queue_crash_wm(NP = 1, NC = 1, NK = 1, ITEMS = 2, COUNTS = 1, NODES = 3, MAXDEPTH = 2,
-    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 
 // ---- the same, small enough to finish ----
 module qcw_s_count {
   import queue_crash_wm(NP = 1, NC = 1, NK = 1, ITEMS = 1, COUNTS = 1, NODES = 3, MAXDEPTH = 1,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_s_count_dies {
   import queue_crash_wm(NP = 1, NC = 1, NK = 1, ITEMS = 1, COUNTS = 1, NODES = 3, MAXDEPTH = 1,
-    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_s_reuse {
   import queue_crash_wm(NP = 1, NC = 1, NK = 0, ITEMS = 3, COUNTS = 0, NODES = 3, MAXDEPTH = 1,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_s_writer_dies {
   import queue_crash_wm(NP = 1, NC = 1, NK = 0, ITEMS = 2, COUNTS = 0, NODES = 4, MAXDEPTH = 2,
-    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(0), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_s_reader_dies {
   import queue_crash_wm(NP = 1, NC = 2, NK = 0, ITEMS = 1, COUNTS = 0, NODES = 3, MAXDEPTH = 1,
-    CRASHABLE = Set(1), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(1), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_s_1p2c {
   import queue_crash_wm(NP = 1, NC = 2, NK = 0, ITEMS = 1, COUNTS = 0, NODES = 3, MAXDEPTH = 1,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = true).* }
 
 // ---- something removed ----
 module qcw_plain_count {
   import queue_crash_wm(NP = 1, NC = 1, NK = 1, ITEMS = 2, COUNTS = 1, NODES = 3, MAXDEPTH = 2,
-    CRASHABLE = Set(), KMAX = 6, ACQ = false, VALIDATE = true, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = false, VALIDATE = true, HELP = true, SAME = true).* }
 module qcw_no_validate {
   import queue_crash_wm(NP = 1, NC = 1, NK = 1, ITEMS = 2, COUNTS = 1, NODES = 3, MAXDEPTH = 2,
-    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = false, HELP = true).* }
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = false, HELP = true, SAME = true).* }
+// 0.21.4: help_tail did not look whether TAIL still named HEAD's node
+module qcw_other_node {
+  import queue_crash_wm(NP = 1, NC = 1, NK = 0, ITEMS = 1, COUNTS = 0, NODES = 3, MAXDEPTH = 1,
+    CRASHABLE = Set(), KMAX = 6, ACQ = true, VALIDATE = true, HELP = true, SAME = false).* }

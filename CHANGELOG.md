@@ -7,6 +7,22 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+- **Fixed: after one `shr_q_prod`, nothing waited on that queue any more.**
+  `shr_q_prod` ends the removes that are waiting. But every later
+  `shr_q_remove_wait` and `shr_q_remove_timedwait` on that queue, in any process,
+  then also returned `SH_ERR_EMPTY` at once instead of waiting. Now it only ends
+  the calls that are waiting when it is called. A queue this has happened to
+  works again as soon as the programs that wait on it are rebuilt. `sharedq
+  pull` without a file calls `shr_q_prod` if a remove is waiting.
+- **Fixed: a remove could say a queue was empty while it held an item.** An add
+  that was held up or killed just after it linked its item, and another process
+  that finished its work for it at the wrong moment, a window of about 15
+  instructions, made a remove return `SH_ERR_EMPTY`. The item was not lost, and
+  the next remove got it. `shr_q_event`, `shr_q_head` and `shr_q_clean` had the
+  same fault.
+
+The memory layout has not changed.
+
 ## 0.21.4 (2026-12-28)
 
 - **Fixed: two ways a queue could stop working, after which adds or removes

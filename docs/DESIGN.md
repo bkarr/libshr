@@ -312,7 +312,7 @@ Extends base header with queue-specific slots:
 | BASE+34 | `LEVEL` | Depth event level |
 | BASE+35 | `MAX_DEPTH` | Maximum queue depth |
 | BASE+36-39 | `EVNT_SEM` | Event semaphore |
-| BASE+40 | `PRODS` | Count of `shr_q_prod` calls |
+| BASE+40 | `PRODS` | Count of `shr_q_prod` calls, only goes up |
 | BASE+41-53 | `AVAIL` | Available slots |
 | BASE+54 | `HDR_END` | End of header |
 
@@ -450,7 +450,8 @@ list says what is on the queue (rules C1-C5, in `spec/queue_crash.qnt` and above
   one per remove, so the depth is the last node's number less `HEAD_CNT`.
 - **C2** An add tests its number against `HEAD_CNT` before it links.
 - **C3** A remove looks at the list, moves on a `TAIL` that was left one node
-  behind, and believes "empty" only if `HEAD_CNT` has not changed meanwhile.
+  behind, and believes "empty" only if the node `HEAD` named was itself the last
+  one and `HEAD_CNT` has not changed meanwhile (`list_is_empty()`).
 - **C4** Semaphores only wake sleepers. A call takes a token if there is one
   *before* it looks at the list. Taken after, it could be the token posted for
   a sleeper.
@@ -462,6 +463,11 @@ Whether the queue was empty, which decides on the arrival signal and the
 counts only the items ahead of its own (rules N1-N3, in `spec/queue_signal.qnt`
 and above `lifo_add()`). Items added since must not count, or two adds at once
 each leave it to the other to tell the listener.
+
+`shr_q_prod()` ends the removes that wait when it is called, and no later ones:
+it raises `PRODS` and posts one token, and a waiting remove returns once `PRODS`
+is no longer what it was when that call began, posting a token for the next
+(rules P1-P3, in `spec/queue_prod.qnt`).
 
 An object is created under a hidden name and given its own with `link()` when it
 is complete (`create_hidden_object()` and `publish_object()` in

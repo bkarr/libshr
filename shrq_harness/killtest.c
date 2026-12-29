@@ -13,6 +13,11 @@
        after every CREATE_STRIDE instructions: either there is none, and it can
        be created, or there is one, and it works.
 
+       And a remove against an add stopped just after it linked its item: after
+       every LOOK_STRIDE instructions of the remove another process looks at the
+       queue, which finishes that add's work. The remove must not say the queue
+       is empty.
+
     2. Processes that add and remove, most of them asleep on a full or an empty
        queue, are killed with SIGKILL at random and replaced. Items must keep
        moving, none may be delivered twice, no more may be missing than readers
@@ -43,6 +48,7 @@
 #define ROOM 3              // max depth in part 1
 #define MAX_STEPS 50000     // more: the call cannot be stepped
 #define CREATE_STRIDE 13    // a create is several times longer than an add
+#define LOOK_STRIDE 3       // the fault this looks for was 16 instructions wide
 
 typedef enum { ADD, REMOVE, EVENT } op_e;
 
@@ -247,6 +253,136 @@ static bool every_step( const char *what, op_e op, bool lifo ) {
 }
 
 
+// a child that stops, to be stepped, and then makes one call
+static pid_t start_call( shr_q_s *q, op_e op ) {
+
+    pid_t pid = fork();
+
+    if ( pid != 0 ) {
+
+        waitpid( pid, NULL, 0 );
+        return pid;
+    }
+
+    void *buffer = malloc( 256 );
+    size_t size = 256;
+    long v = 1;
+    ptrace( PTRACE_TRACEME, 0, NULL, NULL );
+    raise( SIGSTOP );
+    _exit( op == REMOVE ? shr_q_remove( q, &buffer, &size ).status :
+                          shr_q_add( q, &v, sizeof(v) ) );
+}
+
+
+// one instruction of a child; returns false if it has ended
+static bool step( pid_t pid, int *status ) {
+
+    if ( ptrace( PTRACE_SINGLESTEP, pid, NULL, NULL ) < 0 ) {
+
+        perror( "ptrace" );
+        kill( pid, SIGKILL );
+        exit( 2 );
+    }
+
+    waitpid( pid, status, 0 );
+    return WIFSTOPPED( *status );
+}
+
+
+/*
+    an add stopped once its item is linked, a remove, and after n instructions
+    of that a look at the queue by this process, which moves TAIL on
+
+    returns what the remove returned, or -1 if a call cannot be stepped;
+    *ended is true if the remove ended first
+*/
+static int remove_beside_add( long n, bool *ended ) {
+
+    struct timespec added;
+    long id;
+    int status = 0, result = -1;
+    shr_q_s *q = new_queue( EVENT, false );     // no items
+    pid_t adder = start_call( q, ADD );
+
+    for ( long i = 0; i < MAX_STEPS && shr_q_count( q ) == 0; i++ ) {
+
+        if ( !step( adder, &status ) ) {
+
+            break;
+        }
+    }
+
+    *ended = false;
+
+    if ( shr_q_count( q ) == 1 && WIFSTOPPED( status ) ) {
+
+        pid_t remover = start_call( q, REMOVE );
+
+        for ( long i = 0; i < n && !*ended; i++ ) {
+
+            *ended = !step( remover, &status );
+        }
+
+        if ( !*ended && n < MAX_STEPS ) {
+
+            shr_q_head( q, &added, &id );
+            ptrace( PTRACE_CONT, remover, NULL, NULL );
+            waitpid( remover, &status, 0 );
+        }
+
+        if ( WIFEXITED( status ) ) {
+
+            result = WEXITSTATUS( status );
+
+        } else {
+
+            kill( remover, SIGKILL );
+            waitpid( remover, NULL, 0 );
+        }
+    }
+
+    kill( adder, SIGKILL );
+    waitpid( adder, NULL, 0 );
+    shr_q_destroy( &q );
+    return result;
+}
+
+
+static bool every_look( const char *what ) {
+
+    long bad = 0, first = 0, n = 0;
+    bool ended = false;
+
+    if ( remove_beside_add( MAX_STEPS, &ended ) < 0 ) {
+
+        printf( "%-12s cannot be single-stepped here, left out\n", what );
+        return true;
+    }
+
+    for ( ended = false; !ended; ) {
+
+        n += LOOK_STRIDE;
+
+        if ( remove_beside_add( n, &ended ) != SH_OK && bad++ == 0 ) {
+
+            first = n;
+        }
+    }
+
+    if ( bad ) {
+
+        printf( "%-12s another looks at each of %ld points: %ld times no item, "
+                "the first after %ld instructions\n", what, n / LOOK_STRIDE, bad, first );
+
+    } else {
+
+        printf( "%-12s another looks at each of %ld points: ok\n", what, n / LOOK_STRIDE );
+    }
+
+    return bad == 0;
+}
+
+
 static bool create( char kind ) {
 
     shr_q_s *q = NULL;
@@ -425,7 +561,8 @@ static bool every_create( const char *what, char kind ) {
 
 
 /*
-    run every_step, or every_create if kind is not 0, in a process of its own, on the i-th CPU allowed: parent and
+    run every_step, or every_look if kind is 'l', or every_create if it is
+    another letter, in a process of its own, on the i-th CPU allowed: parent and
     child take turns at every instruction, which is much faster on one CPU
 */
 static pid_t start_every_step( int i, const char *what, op_e op, bool lifo,
@@ -458,6 +595,11 @@ static pid_t start_every_step( int i, const char *what, op_e op, bool lifo,
     snprintf( name, sizeof(name), "killtest_%d", (int) getpid() );
 
     prctl( PR_SET_PDEATHSIG, SIGKILL );     // no longer than the test itself
+
+    if ( kind == 'l' ) {
+
+        _exit( every_look( what ) ? 0 : 1 );
+    }
 
     if ( kind ) {
 
@@ -661,10 +803,11 @@ int main( int argc, char **argv ) {
         start_every_step( 4, "add event", EVENT, false, 0 ),
         start_every_step( 5, "create queue", ADD, false, 'q' ),
         start_every_step( 6, "create map", ADD, false, 'm' ),
-        start_every_step( 7, "create slist", ADD, false, 's' )
+        start_every_step( 7, "create slist", ADD, false, 's' ),
+        start_every_step( 8, "remove, add", REMOVE, false, 'l' )
     };
 
-    for ( int i = 0; i < 8; i++ ) {
+    for ( int i = 0; i < 9; i++ ) {
 
         int status = 0;
         waitpid( pids[ i ], &status, 0 );
