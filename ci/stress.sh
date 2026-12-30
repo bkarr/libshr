@@ -44,6 +44,7 @@ qargs() {   # CAP TOTAL
 }
 qbig=$(qargs 8 32)      # 8 4 with 8 cpus or more
 qpeek=$(qargs 4 8)      # 4 2 with 4 cpus or more
+qlifo=$(qargs 4 4)      # 4 1: a thread per cpu, or the barrier only waits
 
 i=1
 while [ $i -le "$ROUNDS" ]; do
@@ -51,6 +52,7 @@ while [ $i -le "$ROUNDS" ]; do
     run $q $qbig 530000
     run $q -1 $qbig 530000
     run $q -p $qpeek 200000
+    run $q -l $qlifo 100000
     run ${q%_harness}_killtest
     run $m 8 2000 200000
     run $m 8 20000 200000 4194304

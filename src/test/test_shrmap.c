@@ -2864,6 +2864,59 @@ static void test_notify( void ) {
 
 
 /*
+    a slot that is emptied keeps the token of the entry it had, so that a thread
+    that is late in moving entries to a larger index does not take it for one
+    that was never used (R5e in shared_map.c); and it is used again
+*/
+static void test_emptied_slots( void ) {
+
+    enum { DESC_SEG = 5, ENTRIES = 4, LAST = 20 };
+    shr_map_s *map = NULL;
+    void *buffer = NULL;
+    size_t buff_size = 0;
+    char key[ 16 ];
+
+    shm_unlink( "testslots" );
+    assert( shr_map_create( &map, "testslots", 0 ) == SH_OK );
+    long *array = ( (shr_base_s*) map )->current->array;
+    long index = array[ BASE ];
+    long bucket = array[ index + DESC_SEG ];
+
+    // many more than there are slots, one or a few at a time
+    for ( int i = 0; i < 1000; i++ ) {
+
+        int n = 1 + i % 5;
+        for ( int j = 0; j < n; j++ ) {
+
+            sprintf( key, "%d-%d", i, j );
+            assert( shr_map_add( map, (uint8_t*) key, strlen( key ), "value", 5,
+                                 &buffer, &buff_size ).status == SH_OK );
+        }
+        for ( int j = 0; j < n; j++ ) {
+
+            sprintf( key, "%d-%d", i, j );
+            assert( shr_map_remove( map, (uint8_t*) key, strlen( key ),
+                                    &buffer, &buff_size ).status == SH_OK );
+        }
+    }
+    array = ( (shr_base_s*) map )->current->array;
+    assert( array[ BASE ] == index );       // no larger index was needed
+
+    int used = 0;
+    for ( int i = 0; i < LAST; i++ ) {
+
+        long *entry = &array[ bucket + ENTRIES + 2 * i ];
+        assert( entry[ 0 ] == 0 );
+        used += entry[ 1 ] != 0;
+    }
+    assert( used == 5 );
+
+    free( buffer );
+    assert( shr_map_destroy( &map ) == SH_OK );
+}
+
+
+/*
     a process killed after it published an entry and before it raised COUNT
     leaves the key in a map whose count is 0
 */
@@ -3012,6 +3065,7 @@ int main( void ) {
     test_scan();
     test_notify();
     test_read_only();
+    test_emptied_slots();
     test_count_too_low();
 
     return 0;

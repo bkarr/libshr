@@ -726,6 +726,8 @@ and again above those functions. In short:
 - growth freezes the old bucket word, freezes each slot, copies old slot `i`
   to destination slot `i`, then marks the bucket done; any number of
   helpers may do this at once
+- an emptied slot keeps the token of the entry it had, and a helper copies
+  only into a slot that was never used (R5e)
 - an operation that sees growth first migrates the old bucket for its key
 
 A ghost map `spec` is updated at each linearisation point. `safety` is:
@@ -742,18 +744,20 @@ All configurations below were checked exhaustively with TLC and hold:
 
 | module             | setup                                              | states |
 |--------------------|----------------------------------------------------|--------|
-| `map_churn`        | remove+add, put, get on one key; slots are reused  | 85k    |
-| `map_add_add`      | two adds of one key, a remove and a get            | 18k    |
+| `map_churn`        | remove+add, put, get on one key; slots are reused  | 111k    |
+| `map_add_add`      | two adds of one key, a remove and a get            | 23k    |
 | `map_reuse`        | a replace frees a pair that an add of another key reuses, against a get | 8k |
-| `map_grow_get`     | growth against two gets                            | 17k    |
-| `map_grow_put`     | growth against a replace of a key being moved      | 37k    |
-| `map_grow_remove`  | growth against a remove of a key being moved       | 26k    |
-| `map_grow_grow`    | two growers, so migration is helped                | 53k    |
-| `map_grow_twice`   | two successive growths, one slot per bucket        | 150k   |
+| `map_grow_get`     | growth against two gets                            | 19k    |
+| `map_grow_put`     | growth against a replace of a key being moved      | 41k    |
+| `map_grow_remove`  | growth against a remove of a key being moved       | 29k    |
+| `map_grow_grow`    | two growers, so migration is helped                | 59k    |
+| `map_grow_twice`   | two successive growths, one slot per bucket        | 162k   |
 | `map_nomem`        | no table left to grow into                         | 1k     |
-| `map_fail_mem`     | no pair left: an add and a put are refused until a remove frees one; gets run alongside | 401k |
-| `map_grow_3`       | two helpers and a remove of a moved key            | 23.7M  |
-| `map_grow_3put`    | two helpers and a replace of a moved key           | 46.1M  |
+| `map_fail_mem`     | no pair left: an add and a put are refused until a remove frees one; gets run alongside | 526k |
+| `map_grow_3`       | two helpers and a remove of a moved key            | 32.3M  |
+| `map_grow_late`    | a helper that stops while the key it moves is moved by others and removed, and a second remove of it | 7.1M |
+| `map_grow_late_put` | the same with a replace in place of the second remove | 11.0M |
+| `map_grow_3put`    | two helpers and a replace of a moved key           | 57.1M  |
 
 Each rule removed in turn fails, which shows the model can see its absence:
 
@@ -761,6 +765,8 @@ Each rule removed in turn fails, which shows the model can see its absence:
 |---------------------|----------------------------------------|---------------------------|
 | `map_no_freeze_put` | R5b freeze each slot before copying    | `matchesSpec`, `noDangling`, `noLeak`, double free |
 | `map_done_first`    | R5c read destination word, then check done | `noDangling`, `matchesSpec`, `noLeak` |
+| `map_forget_token`  | R5e an emptied slot keeps its token, against a second remove | double free |
+| `map_forget_token_put` | the same, against a replace          | `matchesSpec` (the new value is lost) |
 | `map_no_validate`   | R3 re-read the bucket word on a hit    | `matchesSpec`, `noFault`  |
 | `map_no_help`       | R6 migrate the old bucket first        | `noFault` (wrong get result) |
 | `map_no_mismatch_check` | R4b re-read the slot after a key mismatch | `noFault` (present key reported absent) |
@@ -769,15 +775,28 @@ R4b was found while writing the C: the first version of the model had no
 configuration in which a second key reused a freed pair, so the gap was
 invisible. `map_reuse` is that configuration.
 
+R5e was missed by the model for longer. Up to 0.21.6 an emptied slot went back
+to (0, 0), and a helper that found the old bucket done took back a slot it had
+written that was never published. In between, the slot holds a live entry with
+the old token, and a remove or a replace that had read the slot before the
+entry was removed finds what it expects and succeeds as well. That takes a
+helper, a second caller for the same key and somebody who has removed it, all
+at once, and no configuration had all three. `map_grow_late` and
+`map_grow_late_put` do; `map_forget_token` and `map_forget_token_put` are the
+same with the old rule, and fail. It was found by a proof of the map for any
+number of threads, not by this model: a configuration shows only what its few
+threads can do.
+
 With `EVICT = false` (a map without a limit, or one created with
 `SM_FAIL_WHEN_FULL`) an add or put that finds no pair, or a full bucket and
 no table to grow into, is refused with `nomem` and changes nothing.
 `map_nomem` and `map_fail_mem` cover both; the witness `neverRefused` is
 violated in `map_fail_mem`, which shows a refusal is reached.
 
-Three witnesses (`neverGrown`, `neverQuiet`, `neverWithdrawn`) are expected
-to be violated; they confirm that growth completes, every call returns, and
-the path where a late helper takes back an unpublished slot is reached.
+Three witnesses (`neverGrown`, `neverQuiet`, `neverLate`) are expected to be
+violated; they confirm that growth completes, every call returns, and a
+helper comes late to a slot that has been emptied. `neverWithdrawn`, the old
+way of taking a slot back, is violated only in `map_forget_token`.
 
 Limits of this model:
 
@@ -816,11 +835,11 @@ these hold, checked exhaustively:
 
 | module             | setup                                                        | states |
 |--------------------|--------------------------------------------------------------|--------|
-| `map_evict_mem`    | an add evicts for memory, against two gets and a remove      | 98k    |
-| `map_evict_two`    | two adds evict at once and may choose the same victim        | 490k   |
-| `map_evict_claim`  | a remove frees a pair, one add claims a slot with it, another must evict | 456k |
-| `map_evict_bucket` | E2: full bucket, no table to grow into, against a put and a get | 478k |
-| `map_evict_grow`   | E1 while two adds grow the index                             | 57.3M  |
+| `map_evict_mem`    | an add evicts for memory, against two gets and a remove      | 102k    |
+| `map_evict_two`    | two adds evict at once and may choose the same victim        | 597k   |
+| `map_evict_claim`  | a remove frees a pair, one add claims a slot with it, another must evict | 515k |
+| `map_evict_bucket` | E2: full bucket, no table to grow into, against a put and a get | 533k |
+| `map_evict_grow`   | E1 while two adds grow the index                             | 75.1M  |
 
 `map_evict_no_validate` (E3 off) fails `noFault`, `noDangling`,
 `matchesSpec` and `noLeak`: the evictor takes the pair of an insert that has
@@ -859,12 +878,12 @@ exhaustively:
 
 | module                | setup                                                       | states |
 |-----------------------|-------------------------------------------------------------|--------|
-| `map_scan_grow`       | a scan across growth, while a moved key is replaced          | 30k    |
-| `map_scan_grow_twice` | a scan across two growths, one slot per bucket               | 71k    |
+| `map_scan_grow`       | a scan across growth, while a moved key is replaced          | 35k    |
+| `map_scan_grow_twice` | a scan across two growths, one slot per bucket               | 78k    |
 | `map_scan_churn`      | remove + add of one key and a replace of another             | 87k    |
 | `map_scan_claim`      | a slot emptied and claimed, not yet published, while read   | 13k    |
 | `map_scan_reuse`      | filtered: the wanted key's pair is replaced, freed and reused for a key outside the filter | 2k |
-| `map_scan_dup`        | a returned key moves past the cursor when the index grows    | 21k    |
+| `map_scan_dup`        | a returned key moves past the cursor when the index grows    | 24k    |
 
 Each rule removed fails `safety`:
 
@@ -996,22 +1015,29 @@ With every load ordered, `safety` holds:
 
 | module             | setup                                            | states |
 |--------------------|--------------------------------------------------|--------|
-| `wmap_churn`       | remove+add against a get, one key                | 2.7k   |
-| `wmap_churn3`      | remove+add, put, get on one key                  | 15.3M  |
-| `wmap_add_add`     | two adds of one key and a remove                 | 260k   |
+| `wmap_churn`       | remove+add against a get, one key                | 2.5k   |
+| `wmap_churn3`      | remove+add, put, get on one key                  | 14.1M  |
+| `wmap_add_add`     | two adds of one key and a remove                 | 258k   |
 | `wmap_reuse`       | a freed pair reused for another key, against a get | 110k |
-| `wmap_grow_get`    | growth against two gets                          | 2.1M   |
-| `wmap_grow_put`    | growth against a replace of a key being moved    | 11.3M  |
-| `wmap_grow_remove` | growth against a remove of a key being moved     | 5.3M   |
-| `wmap_grow_grow`   | two growers                                      | 9.3M   |
-| `wmap_grow_3`      | two helpers and a remove of a moved key          | bounded: 24.7M, 25 min, not finished (run before R4b was added) |
+| `wmap_grow_get`    | growth against two gets                          | 2.0M   |
+| `wmap_grow_put`    | growth against a replace of a key being moved    | 11.0M  |
+| `wmap_grow_remove` | growth against a remove of a key being moved     | 5.2M   |
+| `wmap_grow_grow`   | two growers                                      | 9.2M   |
+| `wmap_grow_late`   | `map_grow_late`: a late helper against two removes | bounded: 9.8M, 30 min, not finished |
+| `wmap_grow_3`      | two helpers and a remove of a moved key          | bounded: 24.7M, 25 min, not finished (run before R4b and R5e were added) |
+
+The bounded run of `wmap_grow_late` had not come to the late helper itself: its
+witness `neverLate` was not violated in 4.5M states either. For R5e this model
+shows that the rule breaks nothing else; that it is enough is checked in
+`shared_map.qnt` only.
 
 Torn reads need no extra re-read: the version in the bucket word only grows
 and tokens are never reused, so a torn value can neither validate nor match
 a DWCAS.
 
-The plain-load results below were run before R4b was added; R4b only adds
-checks, so the failures stand, but the "holds" cells have not been re-run.
+The plain-load results below were run before R4b and R5e were added. At least
+one failure for each site, and the three with every load plain, have been run
+again with both and still fail; the "holds" cells have not been re-run.
 
 With every load plain, `wmap_churn_plain`, `wmap_churn3_plain` and
 `wmap_grow_remove_plain` fail (a get returns a value the key never had, or

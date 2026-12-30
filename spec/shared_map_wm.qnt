@@ -55,7 +55,7 @@
 //   - two-word reads are two steps; the freeze of a slot is a load of both
 //     words followed by a DWCAS
 //   - the stored hash is not modelled; a helper reads the key from the pair
-//   - the switches for rules R3, R5b, R5c and R6 are gone; all rules are on
+//   - the switches for rules R3, R5b, R5c, R5e and R6 are gone; all rules are on
 //
 // Not covered: promises (a thread's stores take effect in program order, no
 // load buffering), the compiler, the allocator.
@@ -94,7 +94,6 @@ module shared_map_wm {
     mp: int, mpv: int,
     mhk: int,
     dlo: int, dhi: int,
-    wrote: bool,
     mall: bool,
     ret: str,
     vrNew: int,
@@ -215,7 +214,7 @@ module shared_map_wm {
     }
     else if (pc == "M1h") (SHI(me.mt, me.mb, me.mi), me.mtv, "mig")
     else if (pc == "MK") (if (okPair(me.mp)) PKEY(me.mp) else NOLOC, me.mpv, "mig")
-    else if (pc == "C1" or pc == "CXl") (WLO(me.mt + 1, db), me.mtv, "mig")
+    else if (pc == "C1") (WLO(me.mt + 1, db), me.mtv, "mig")
     else if (pc == "C1h") (WHI(me.mt + 1, db), me.mtv, "mig")
     else if (pc == "C2") (WLO(me.mt, me.mb), me.mtv, "mig")
     else (NOLOC, 0, "")
@@ -268,7 +267,7 @@ module shared_map_wm {
     pc: "idle", opi: opi, key: -1, mine: -1, mtok: 0, c: 0, cv: 0, wlo: 0, whi: 0,
     i: 0, flo: 0, ft: 0, fp: -1, fpv: 0, rv: 0, seen: Set(), gc: 0,
     mt: 0, mtv: 0, mb: 0, mi: 0, mwlo: 0, mlo: 0, mtk: 0, mp: -1, mpv: 0, mhk: 0,
-    dlo: 0, dhi: 0, wrote: false, mall: false, ret: "",
+    dlo: 0, dhi: 0, mall: false, ret: "",
     vrNew: me.vrNew, vRel: me.vRel, coh: me.coh,
   }
 
@@ -281,7 +280,7 @@ module shared_map_wm {
   }
 
   pure def migrate(me: Proc, t: int, tv: int, b: int, every: bool, ret: str): Proc =
-    { ...me, pc: "M0", mt: t, mtv: tv, mb: b, mi: 0, mall: every, ret: ret, wrote: false }
+    { ...me, pc: "M0", mt: t, mtv: tv, mb: b, mi: 0, mall: every, ret: ret }
 
   // one atomic step of thread p; k selects which admissible write a load reads
   pure def advance(s: State, p: int, k: int): State = {
@@ -407,7 +406,7 @@ module shared_map_wm {
       r.s.upd(p, { ...r.me, pc: "RE" })
     }
     else if (pc == "RE") {
-      val r = dwcas(s, me, SLO(me.c, b, me.i), 10 * D + me.fp, me.ft, 0, 0)
+      val r = dwcas(s, me, SLO(me.c, b, me.i), 10 * D + me.fp, me.ft, 0, me.ft)    // R5e
       r.s.finish(p, r.me, "ok")
     }
 
@@ -418,15 +417,16 @@ module shared_map_wm {
       if (v == me.whi) s0.finish(p, me, "absent")
       else s0.upd(p, { ...me, pc: "B0" })
     else if (pc == "CL") {
-      // claim an empty, unpublished slot: DWCAS (0, 0) -> mine
+      // claim an empty, unpublished slot: DWCAS (0, t) -> mine, where t is
+      // the token of the entry it had, or 0 (R5e). The C loads t; if it is
+      // out of date the DWCAS fails and the next slot is tried
       val free = SLOTS.filter(j => not(hasBit(me.wlo, j)) and
-                                   now(s, SLO(me.c, b, j)) == 0 and
-                                   now(s, SHI(me.c, b, j)) == 0)
+                                   now(s, SLO(me.c, b, j)) == 0)
       val j = minOf(free, -1)
       if (j < 0)
         s.upd(p, { ...me, pc: "G0" })
       else {
-        val r = dwcas(s, me, SLO(me.c, b, j), 0, 0, 10 * L + me.mine, me.mtok)
+        val r = dwcas(s, me, SLO(me.c, b, j), 0, now(s, SHI(me.c, b, j)), 10 * L + me.mine, me.mtok)
         r.s.upd(p, { ...r.me, pc: "PB", i: j })
       }
     }
@@ -438,7 +438,7 @@ module shared_map_wm {
       else r.s.upd(p, { ...r.me, pc: "WD" })
     }
     else if (pc == "WD") {
-      val r = dwcas(s, me, SLO(me.c, b, me.i), 10 * L + me.mine, me.mtok, 0, 0)
+      val r = dwcas(s, me, SLO(me.c, b, me.i), 10 * L + me.mine, me.mtok, 0, me.mtok)
       r.s.upd(p, { ...r.me, pc: "B0" })
     }
 
@@ -475,7 +475,7 @@ module shared_map_wm {
       if (j >= CAP)
         s.upd(p, { ...me, pc: "M9" })
       else if (stOf(v) == L or stOf(v) == F)
-        s0.upd(p, { ...me, pc: "M1h", mi: j, mlo: v, mp: pairOf(v), mpv: vw, wrote: false })
+        s0.upd(p, { ...me, pc: "M1h", mi: j, mlo: v, mp: pairOf(v), mpv: vw })
       else
         s0.upd(p, { ...me, mi: j + 1 })
     }
@@ -494,29 +494,19 @@ module shared_map_wm {
     else if (pc == "C1h")
       s0.upd(p, { ...me, pc: "C2", dhi: v })
     else if (pc == "C2")
-      if (doneOf(v)) s0.upd(p, { ...me, pc: "CX" })
+      if (doneOf(v)) s0.upd(p, { ...me, pc: "MN" })
       else if (hasBit(me.dlo, me.mi)) s0.upd(p, { ...me, pc: "M1", mi: me.mi + 1 })
       else s0.upd(p, { ...me, pc: "C4" })
     else if (pc == "C4") {
+      // R5e: only into a slot that was never used
       val r = dwcas(s, me, SLO(me.mt + 1, db, me.mi), 0, 0, 10 * L + me.mp, me.mtk)
-      r.s.upd(p, { ...r.me, pc: "C5", wrote: me.wrote or r.ok })
+      r.s.upd(p, { ...r.me, pc: "C5" })
     }
     else if (pc == "C5") {
       val r = dwcas(s, me, WLO(me.mt + 1, db), me.dlo, me.dhi, me.dlo + 2^me.mi, me.dhi + 1)
-      if (r.ok) r.s.upd(p, { ...r.me, pc: "M1", mi: me.mi + 1, wrote: false })
+      if (r.ok) r.s.upd(p, { ...r.me, pc: "M1", mi: me.mi + 1 })
       else r.s.upd(p, { ...r.me, pc: "C1" })
     }
-    else if (pc == "CX")
-      s.upd(p, { ...me, pc: if (me.wrote) "CXl" else "MN" })
-    else if (pc == "CXl")
-      s0.upd(p, { ...me, pc: "CY", dlo: v })
-    else if (pc == "CY")
-      if (hasBit(me.dlo, me.mi))
-        s.upd(p, { ...me, pc: "MN", wrote: false })
-      else {
-        val r = dwcas(s, me, SLO(me.mt + 1, db, me.mi), 10 * L + me.mp, me.mtk, 0, 0)
-        r.s.upd(p, { ...r.me, pc: "MN", wrote: false })
-      }
     else if (pc == "M9") {
       val lo = now(s, WLO(me.mt, me.mb))
       val r = cas(s, me, WLO(me.mt, me.mb), lo, if (doneOf(lo)) lo else lo + 128)
@@ -575,7 +565,7 @@ module shared_map_wm {
     pc: "idle", opi: 0, key: -1, mine: -1, mtok: 0, c: 0, cv: 0, wlo: 0, whi: 0,
     i: 0, flo: 0, ft: 0, fp: -1, fpv: 0, rv: 0, seen: Set(), gc: 0,
     mt: 0, mtv: 0, mb: 0, mi: 0, mwlo: 0, mlo: 0, mtk: 0, mp: -1, mpv: 0, mhk: 0,
-    dlo: 0, dhi: 0, wrote: false, mall: false, ret: "",
+    dlo: 0, dhi: 0, mall: false, ret: "",
     vrNew: 0, vRel: 0, coh: Map(),
   }
 
@@ -636,6 +626,17 @@ module shared_map_wm {
   // some load had more than one write to choose from
   val neverStale = PIDS.forall(p => choices(s, p) <= 1)
 
+  // witness, expected to be VIOLATED: a late helper is about to write a slot
+  // that has been copied to, removed and emptied since it looked (R5e)
+  val neverLate = PIDS.forall(p => {
+    val m = s.procs.get(p)
+    m.pc == "C4" implies {
+      val t = m.mt + 1
+      val b = m.mhk % nb(t)
+      not(now(s, SLO(t, b, m.mi)) == 0 and now(s, SHI(t, b, m.mi)) != 0)
+    }
+  })
+
   val safety = and { noFault, noDangling, matchesSpec, noLeak }
 }
 
@@ -690,6 +691,14 @@ module wmap_grow_grow {
   import shared_map_wm(
     SCRIPTS = [[{ op: "add", key: 2 }], [{ op: "add", key: 4 }]],
     CAP = 2, TABLES = 2, PAIRS = 4, INIT = [0, 1], PLAIN = Set(), KMAX = 6).*
+}
+
+// a helper that is late for a key others have moved and removed (R5e)
+module wmap_grow_late {
+  import shared_map_wm(
+    SCRIPTS = [[{ op: "add", key: 2 }, { op: "remove", key: 0 }], [{ op: "remove", key: 0 }],
+               [{ op: "get", key: 1 }]],
+    CAP = 2, TABLES = 2, PAIRS = 3, INIT = [0, 1], PLAIN = Set(), KMAX = 8).*
 }
 
 module wmap_grow_3 {

@@ -311,7 +311,10 @@ static void MurmurHash3_x64_128 ( const void * key, const int len,
         still unchanged.  Pairs are freed at once.
     R5  Growth freezes the old bucket word, freezes each entry, copies old
         slot i to slot i of its destination bucket, and marks the old bucket
-        done.  Any number of threads may help.
+        done.  Any number of threads may help.  A slot that is emptied keeps
+        the token of the entry it had, and a helper copies only into a slot
+        that was never used (R5e): a late one would otherwise write back an
+        entry that has been copied and removed since it looked.
     R6  An operation that sees growth in progress first migrates the old
         bucket for its key.
 
@@ -1636,7 +1639,6 @@ static sh_status_e migrate_bucket(
         }
 
         long *dent = &db[ PAIR_IDX + ( i * PAIR_IDX_SZ ) ];
-        bool wrote = false;
 
         while ( true ) {
 
@@ -1649,15 +1651,7 @@ static sh_status_e migrate_bucket(
 
             if ( ALOAD( &ob[ BITMAP ] ) & BKT_DONE ) {
 
-                // bucket finished by others; take back an unpublished write
-                if ( wrote && !( ALOAD( &db[ BITMAP ] ) & ( 1L << i ) ) ) {
-
-                    DWORD mine = { .low = live, .high = seen.high };
-                    DWORD empty = { .low = 0, .high = 0 };
-                    ( void ) DWCAS( (DWORD*) dent, &mine, empty );
-                }
-
-                return SH_OK;
+                return SH_OK;   // bucket finished by others
             }
 
             if ( dword.low & ( 1L << i ) ) {
@@ -1665,12 +1659,11 @@ static sh_status_e migrate_bucket(
                 break;      // already copied
             }
 
-            DWORD empty = { .low = 0, .high = 0 };
+            // R5e: only a slot never used is ( 0, 0 ); one that was emptied
+            // keeps its last token, so a late helper cannot fill it again
+            DWORD unused = { .low = 0, .high = 0 };
             DWORD copy = { .low = live, .high = seen.high };
-            if ( DWCAS( (DWORD*) dent, &empty, copy ) ) {
-
-                wrote = true;
-            }
+            ( void ) DWCAS( (DWORD*) dent, &unused, copy );
 
             DWORD after = { .low = dword.low | ( 1L << i ), .high = dword.high + 1 };
             if ( DWCAS( (DWORD*) &db[ BITMAP ], &dword, after ) ) {
@@ -2035,7 +2028,7 @@ static void retire_entry(
     }
 
     DWORD dead = { .low = pr->seen.low | ENT_DEAD, .high = pr->seen.high };
-    DWORD empty = { .low = 0, .high = 0 };
+    DWORD empty = { .low = 0, .high = pr->seen.high };
     ( void ) DWCAS( (DWORD*) pr->ent, &dead, empty );
 }
 
@@ -2389,7 +2382,9 @@ static sm_item_s map_store(
             }
 
             ent = &bkt[ PAIR_IDX + ( i * PAIR_IDX_SZ ) ];
-            DWORD empty = { .low = 0, .high = 0 };
+            // an empty slot keeps the token of the entry it had last (R5e);
+            // if this one is out of date the claim fails, as for a slot in use
+            DWORD empty = { .low = 0, .high = ALOAD( &ent[ 1 ] ) };
             if ( DWCAS( (DWORD*) ent, &empty, entry ) ) {
 
                 claimed = i;
@@ -2432,7 +2427,7 @@ static sm_item_s map_store(
 
         // withdraw the claim
         DWORD claim = entry;
-        DWORD empty = { .low = 0, .high = 0 };
+        DWORD empty = { .low = 0, .high = entry.high };
         ( void ) DWCAS( (DWORD*) ent, &claim, empty );
     }
 }

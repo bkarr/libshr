@@ -1608,7 +1608,9 @@ static sq_item_s deq(
 
     while ( data_slot == 0 ) {
 
-        if ( array[ STACK_HEAD ] == 0 ) {
+        // ordered, so that it is read again each time: lifo_remove can come back
+        // without a barrier, and a plain load may then be done only once
+        if ( ALOAD( &array[ STACK_HEAD ] ) == 0 ) {
 
             long head = array[ HEAD ];
             if (head == array[ TAIL ] ) {

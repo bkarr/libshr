@@ -75,12 +75,12 @@ Tests are located in `src/test/`:
 ### Performance/Stress Testing
 ```bash
 cd shrq_harness
-./shrq_harness [-1] [-p] <ncpus> <threads_per_cpu> <iterations> [<size>]
+./shrq_harness [-1] [-l | -p] <ncpus> <threads_per_cpu> <iterations> [<size>]
 
 # Example: 8 cpus x 4 threads = 32 threads, half writers, half readers
 ./shrq_harness 8 4 530000
 ```
-`<ncpus>` may not exceed the CPUs online, and the total thread count must be even. The harness validates correct ordering by summing integer values, prints `FAILED` and exits non-zero if the sums differ, and reports throughput. With `-1` every thread uses the creating handle instead of opening its own. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run.
+`<ncpus>` may not exceed the CPUs online, and the total thread count must be even. The harness validates correct ordering by summing integer values, prints `FAILED` and exits non-zero if the sums differ, and reports throughput. With `-1` every thread uses the creating handle instead of opening its own. With `-p` (`./shrq_harness -p 4 2 200000`) a peeker thread calls `shr_q_head` throughout; every id it saw must be of an item removed, with the same added time, and not one whose removal was counted before the peek began. It prints the number of peeks and errors and `FAILED` on any error. Without the re-read of `HEAD_CNT` and `HEAD` it fails in every run. With `-l` (`./shrq_harness -l 4 1 100000`) the queue is in adaptive LIFO mode, every thread adds one item, and then all remove until it is empty, round after round. A plain load of `STACK_HEAD` in `deq` makes it hang in nearly every run on ARM (GCC 13 at `-O3`), also under `qemu-aarch64`, but not on x86_64.
 
 ```bash
 cd shrq_harness
@@ -177,6 +177,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 - Readers copy, then validate that the entry word is unchanged; a key *mismatch* is also trusted only if the entry word is unchanged. Pairs are freed immediately, with no reader counts. This is why a pointer into a pair cannot be handed to a caller
 - A hit or a miss is acted on only after re-reading the bucket word
 - Scan (rules S1-S3): the cursor is a bucket position in reverse-bit order with the slot in its low 5 bits, so it stays valid as the index doubles (bucket b splits into adjacent positions b and b+n, and an entry keeps its slot number). Each entry is validated like a get, filtered by token from the entry word alone (tokens are never reused), and returned only after the bucket word is re-read. Each call is a short guarded call; nothing is held between calls. A key present throughout is returned at least once; duplicates are possible across growth or a remove and re-add
+- An emptied slot keeps the token of the entry it had, `(0, token)`, and a claim swaps from the word it read. Only a slot never used is `(0, 0)`, and a helper of a growth copies only into such a one (R5e): otherwise a late helper brings back an entry that was removed
 - Growth doubles the index: freeze the old bucket word, freeze each entry, copy old slot i to slot i of its destination bucket, mark the bucket done. Any thread may help, and an operation that sees growth first migrates the old bucket for its key
 - Retired indexes go on a deferred list and are freed when a call that is ending finds itself the only call in progress. A process that dies inside a call leaves that count raised, and retired indexes are then never freed
 - Notification (`spec/map_notify_wm.qnt`): every change bumps the change count after its DWCAS has taken effect (in `map_store` after a publish or a replace, and in `retire_entry` for remove, delete and both evictions), and makes the futex wake call only if a waiter set the asleep bit. A waiter sets the bit with a CAS and sleeps on that exact value, so a change between its check and its sleep cannot be lost; while asleep it holds the handle's extent count but not the map-wide count of calls in progress. A writer draws its token before it publishes, so `ID_CNTR` is not a safe `after_token`: the call that ends alone reads `ID_CNTR` before its `AFS` and raises the token mark to it. The mark lags under constant overlapping calls or after a process dies inside a call; scans then return more, never less
@@ -285,6 +286,7 @@ The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is corr
 
 ## Code Modification Guidelines
 
+- **Retry loops:** a loop that reads shared memory again must do it with `ALOAD`, or pass a barrier on every way round. The compiler may otherwise keep the first value in a register (`deq` did on ARM); neither the models nor x86_64 show it.
 - **Atomic operations:** All atomic primitives are centralized in `src/shared_int.h` via macros (CAS, DWCAS, AFA, AFS). Changes to memory ordering semantics should be made there.
 - **Memory layout versions:** The queue header uses a VERSION field. Structural changes to shared memory layout require version increment and migration logic.
 - **Lock-free invariants:** Modifications to queue operations must maintain lock-free progress guarantees and ABA counter semantics.

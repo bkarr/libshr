@@ -99,6 +99,7 @@ typedef struct rec
 } rec_t;
 
 static bool peek = false;
+static bool lifo = false;           // -l: see validate_drainer
 static bool one_handle = false;     // -1: every thread uses the creator's handle
 static volatile bool workers_done = false;
 static volatile unsigned long removed_seq = 0;
@@ -264,6 +265,77 @@ void *validate_peeker(
 }
 
 
+/*
+    -l: adaptive LIFO with a level of 1, so that all but the first item go on
+    the stack. In each round every thread adds an item, and when all have, every
+    thread removes until the queue is empty. With nobody adding, a remove that
+    loses the race for the last item on the stack must notice that itself: one
+    that does not goes round for ever.
+*/
+static pthread_barrier_t barrier;
+
+void *validate_drainer(
+    void *arg
+)   {
+    long id = (long)arg;
+    shr_q_s *q = queue;
+    void *buffer = NULL;
+    size_t size = 0;
+    unsigned long in = 0;
+    unsigned long out = 0;
+    if (!one_handle) {
+        q = NULL;
+        sh_status_e status = shr_q_open(&q, QNAME, SQ_READWRITE);
+        assert(status == SH_OK);
+    }
+    for (long i = 0; i < iterations; i++) {
+        long value = i * 1000 + id + 1;
+        while (shr_q_add(q, &value, sizeof(value)) != SH_OK)
+            printf("add failed\n");
+        in += value;
+        pthread_barrier_wait(&barrier);
+        sq_item_s item;
+        while ((item = shr_q_remove(q, &buffer, &size)).status == SH_OK) {
+            out += *(long *)item.value;
+        }
+        if (item.status != SH_ERR_EMPTY)
+            printf("remove failed %i\n", item.status);
+        pthread_barrier_wait(&barrier);
+    }
+    free(buffer);
+    AAF(&verif, in);
+    AAF(&output, out);
+    if (!one_handle) {
+        shr_q_close(&q);
+    }
+    return NULL;
+}
+
+
+static int drain_together(
+    int threads
+)   {
+    pthread_t *t = calloc(threads, sizeof(pthread_t));
+    assert(t);
+    assert(shr_q_level(queue, 1) == SH_OK);
+    assert(shr_q_limit_lifo(queue, true) == SH_OK);
+    assert(!pthread_barrier_init(&barrier, NULL, threads));
+    for (long i = 0; i < threads; i++) {
+        assert(!pthread_create(&t[i], NULL, validate_drainer, (void *)i));
+    }
+    for (int i = 0; i < threads; i++) {
+        assert(!pthread_join(t[i], NULL));
+    }
+    free(t);
+    printf("rounds=%li input=%lu output=%lu\n", iterations, verif, output);
+    if (verif != output) {
+        printf("FAILED: sums differ\n");
+        return 1;
+    }
+    return 0;
+}
+
+
 static int by_uid(
     const void *a,
     const void *b
@@ -391,9 +463,12 @@ int main(
 
     (void)remove("/dev/shm/testq");
 
-    while (argc > 1 && (strcmp(argv[1], "-p") == 0 || strcmp(argv[1], "-1") == 0)) {
+    while (argc > 1 && (strcmp(argv[1], "-p") == 0 || strcmp(argv[1], "-l") == 0 ||
+                        strcmp(argv[1], "-1") == 0)) {
         if (argv[1][1] == 'p') {
             peek = true;
+        } else if (argv[1][1] == 'l') {
+            lifo = true;
         } else {
             one_handle = true;
         }
@@ -403,7 +478,7 @@ int main(
     }
 
     if (argc < 4 || argc > 5) {
-        fprintf(stderr, "%s: [-1] [-p] <ncpus> <nthreads> <iterations> [<size>]\n",
+        fprintf(stderr, "%s: [-1] [-l | -p] <ncpus> <nthreads> <iterations> [<size>]\n",
                 argv[0]);
         return 1;
     }
@@ -445,6 +520,11 @@ int main(
         if (result) {
             printf("unable to create queue, mutex, or cond\n");
         } else {
+            if (lifo) {
+                int failed = drain_together(total);
+                shr_q_destroy(&queue);
+                return failed;
+            }
             t = (pthread_t *)calloc(total + 1, sizeof(pthread_t));
             if (peek) {
                 removals = calloc(total / 2 * iterations, sizeof(rec_t));

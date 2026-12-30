@@ -7,6 +7,29 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+Rebuild every program that uses a map, and every program on ARM that uses a
+queue with adaptive LIFO. The memory layout has not changed, so existing maps
+and queues still work. All programs that share a map should be rebuilt: one
+that is not can still cause the first fault below for the others, and takes a
+slot that a rebuilt one has emptied for one in use, so that the index grows
+sooner than it must.
+
+- **Fixed: a key removed from a map while its index grew could be removed
+  twice.** A thread that helped to move a bucket, and was held up at one moment
+  while others moved the same entry and it was removed, wrote the entry back.
+  It was not found by a get, but another remove or a replace of that key that
+  was under way at the same time could succeed as well. After a remove, two
+  callers had the value and its memory was freed twice, so that later two values
+  could share one block; after a replace, the new value was lost. It needs three
+  threads or processes and an exact moment; no program is known to have met it.
+- **Fixed: `shr_q_remove` could go round for ever on ARM**, at full speed, in
+  adaptive LIFO mode: when another thread took the last item off the stack just
+  after it had looked, until something was put on the stack again. GCC at `-O3`
+  took the head of the stack to be the same each time, which the code let it. On
+  x86_64 GCC 13 does not do so.
+- `shrq_harness -l` empties a queue in adaptive LIFO mode with all threads at
+  once, round after round, which finds the second fault.
+
 ## 0.21.6 (2026-12-29)
 
 Rebuild programs that use the three functions below. The memory layout has not
