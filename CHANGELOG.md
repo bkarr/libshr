@@ -7,6 +7,8 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.7 (2026-12-30)
+
 Rebuild every program that uses a map, and every program on ARM that uses a
 queue with adaptive LIFO. The memory layout has not changed, so existing maps
 and queues still work. All programs that share a map should be rebuilt: one
