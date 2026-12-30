@@ -64,9 +64,10 @@ cd src && make checkint64    # Internal memory tests only
 cd src && make checkshr64    # Shared memory tests only
 cd src && make checkmap64    # Map tests only
 cd src && make checksl64     # Skiplist tests only
+cd src && make checkasan     # All of them under the address, leak and undefined behaviour sanitizers
 ```
 Tests are located in `src/test/`:
-- `test_internal.c` - Tests internal memory allocation functions
+- `test_internal.c` - Tests internal memory allocation functions, and that failed creates, opens and destroys release all they hold (descriptors are counted; memory is only seen by `checkasan`). A test must release its own handles and buffers, or `checkasan` fails
 - `test_shared.c` - Tests base shared memory operations
 - `test_shrq.c` - Tests shared queue operations
 - `test_shrmap.c` - Tests shared map operations (single-threaded; its last test creates a map with a 4096 byte limit and depends on exactly 20 entries fitting, so it is sensitive to the size of the map header)

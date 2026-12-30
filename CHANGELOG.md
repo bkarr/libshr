@@ -7,6 +7,21 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+The memory layout has not changed, and nothing needs to be rebuilt at once.
+
+- **Fixed: a call that failed could keep memory and a file descriptor**
+  ([#15](https://github.com/bkarr/libshr/issues/15)). An open of a queue, map or
+  skiplist kept the name and an extent if the object was there but could not be
+  opened (no permission, or too many open files), and the name and the
+  descriptor if it could not be mapped. A create kept the descriptor if the
+  object could not be given its size, and a destroy kept the name if another
+  handle had already destroyed the object. A program that tries again and again
+  would in the end run out of descriptors.
+- Fixed: a handle whose descriptor was 0, because the program had closed its
+  standard input, did not close it.
+- `make -C src checkasan` runs the unit tests under the address, leak and
+  undefined behaviour sanitizers; so does CI.
+
 ## 0.21.7 (2026-12-30)
 
 Rebuild every program that uses a map, and every program on ARM that uses a

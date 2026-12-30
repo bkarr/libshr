@@ -25,8 +25,13 @@ THE SOFTWARE.
 
 
 #include <assert.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include "shared_int.h"
 
@@ -82,7 +87,7 @@ static void test_creation(void)
     assert(memcmp(base->name, "basetest", 8) == 0);
     assert(base->current->size == PAGE_SIZE);
     assert(base->current->slots == PAGE_SIZE >> SZ_SHIFT);
-    shm_unlink("basetest");
+    discard_object(&base);
 }
 
 
@@ -99,8 +104,7 @@ void test_expansion(void)
     assert(view.status == SH_OK);
     assert(validate_existence("basetest", &size) == SH_OK);
     assert(size > PAGE_SIZE);
-    shm_unlink("basetest");
-
+    discard_object(&base);
 }
 
 
@@ -116,7 +120,7 @@ void test_flags(void)
     assert(clear_flag(base->current->array, 1));
     assert(base->current->array[FLAGS] == 0);
     assert(clear_flag(base->current->array, 1) == false);
-    shm_unlink("basetest");
+    discard_object(&base);
 }
 
 
@@ -137,7 +141,7 @@ static void test_alloc_idx_slots(void)
     assert(view.slot > 0);
     assert(view.slot == first);
     add_end(base, view.slot, FREE_TAIL);
-    shm_unlink("basetest");
+    discard_object(&base);
 }
 
 // a process that read the free list's tail when the object was new must not be
@@ -161,7 +165,7 @@ static void test_first_spare_node(void)
     DWORD after = { .low = late.slot, .high = 1000 };
     assert(!DWCAS((DWORD*) &array[first], &tail, after));
     assert(array[first] == first);
-    shm_unlink("basetest");
+    discard_object(&base);
 }
 
 static void test_free_data_array4(long *array)
@@ -200,7 +204,7 @@ static void test_free_data_array4(long *array)
     assert(view.slot == slot[2]);
     view = alloc_data_slots(base, array[3]);
     assert(view.slot == slot[3]);
-    shm_unlink("basetest");
+    discard_object(&base);
 }
 
 static void test_free_data_slots(void)
@@ -241,7 +245,7 @@ static void test_first_fit_allocation(void)
     assert(view.slot == bigger_slot);
     view = alloc_data_slots(base, 20);
     assert(view.slot == biggest_slot);
-    shm_unlink("basetest");
+    discard_object(&base);
     assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
     init_data_allocator(base, BASE);
     view = alloc_data_slots(base, 64);
@@ -268,7 +272,7 @@ static void test_first_fit_allocation(void)
     assert(view.extent->array[view.slot] == 32);
     view = alloc_data_slots(base, 20);
     assert(view.extent->array[view.slot] == 32);
-    shm_unlink("basetest");
+    discard_object(&base);
 }
 
 static void test_large_data_allocation(void)
@@ -305,7 +309,7 @@ static void test_large_data_allocation(void)
     slot = view.slot;
     assert(slot > 0);
     assert(big_slot == slot);
-    shm_unlink("basetest");
+    discard_object(&base);
 }
 
 static void test_huge_data_allocation(void)
@@ -321,7 +325,97 @@ static void test_huge_data_allocation(void)
     assert(view.status == SH_ERR_NOMEM);
     assert(view.slot == 0);
     assert(base->current->array[DATA_ALLOC] == next);
+    discard_object(&base);
+}
+
+// the lowest free descriptor: higher than before if one was not closed
+static int next_fd(void)
+{
+    int fd = dup(1);
+    assert(fd >= 0);
+    close(fd);
+    return fd;
+}
+
+// sets a soft limit, and returns what it was
+static rlim_t soft_limit(int resource, rlim_t soft)
+{
+    struct rlimit limit;
+    assert(getrlimit(resource, &limit) == 0);
+    rlim_t old = limit.rlim_cur;
+    limit.rlim_cur = soft;
+    assert(setrlimit(resource, &limit) == 0);
+    return old;
+}
+
+static shr_base_s *unopened_base(void)
+{
+    shr_base_s *base = calloc(1, sizeof(shr_base_s));
+    assert(base != NULL);
+    base->current = calloc(1, sizeof(extent_s));
+    assert(base->current != NULL);
+    base->prev = base->current;
+    return base;
+}
+
+// Calls that fail give back all they hold. Memory not freed is only seen by
+// LeakSanitizer (make checkasan), descriptors are counted here.
+static void test_failures_release_all(void)
+{
+    shr_base_s *base = NULL;
+    shr_base_s *other = NULL;
+    int free_fd = next_fd();
+
+    // the object is there, but cannot be opened
     shm_unlink("basetest");
+    assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
+    other = unopened_base();
+    rlim_t old = soft_limit(RLIMIT_NOFILE, 0);
+    sh_status_e status = map_shared_memory(&other, "basetest", PAGE_SIZE);
+    soft_limit(RLIMIT_NOFILE, old);
+    assert(status == SH_ERR_SYS);
+    assert(other == NULL);
+
+    // unlinked by another handle: the second unlink fails
+    other = unopened_base();
+    assert(map_shared_memory(&other, "basetest", PAGE_SIZE) == SH_OK);
+    discard_object(&base);
+    assert(release_mapped_memory(&other) == SH_ERR_SYS);
+    free(other);
+    assert(next_fd() == free_fd);
+
+    // it is opened, but cannot be mapped: its size field is 0
+    int fd = shm_open("basetest", O_RDWR | O_CREAT | O_EXCL, FILE_MODE);
+    assert(fd >= 0);
+    assert(ftruncate(fd, PAGE_SIZE) == 0);
+    close(fd);
+    other = unopened_base();
+    assert(map_shared_memory(&other, "basetest", PAGE_SIZE) == SH_ERR_ARG);
+    assert(other == NULL);
+    assert(next_fd() == free_fd);
+    shm_unlink("basetest");
+
+    // it is created, but cannot be given its size
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    old = soft_limit(RLIMIT_FSIZE, 0);
+    status = create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1);
+    soft_limit(RLIMIT_FSIZE, old);
+    signal(SIGXFSZ, handler);
+    assert(status != SH_OK);
+    assert(base == NULL);
+    assert(next_fd() == free_fd);
+
+    // descriptor 0 is closed like any other
+    int saved = dup(0);
+    close(0);
+    assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
+    assert(base->fd == 0);
+    discard_object(&base);
+    assert(fcntl(0, F_GETFD) == -1);
+    if (saved > 0) {
+        assert(dup2(saved, 0) == 0);
+        close(saved);
+    }
 }
 
 int main(void)
@@ -337,6 +431,7 @@ int main(void)
     test_first_fit_allocation();
     test_large_data_allocation();
     test_huge_data_allocation();
+    test_failures_release_all();
 
     return 0;
 }

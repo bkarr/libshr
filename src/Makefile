@@ -81,6 +81,9 @@ checkint64: shared64
 checkshr64: shared64
 	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkshr64
 
+checkasan:
+	@cd test && $(MAKE) ARCH_FLAGS="$(ARCH_FLAGS)" checkasan
+
 %: %.c
 	@$(CC) $< $(CFLAGS) $(LIB)
 
@@ -92,4 +95,4 @@ clean:
 	done
 
 .PHONY: all all64 debug debug64 check check64 checkmap64 checkq64 checksl64
-.PHONY: clean shared64 checkint64 checkshr64 
+.PHONY: clean shared64 checkint64 checkshr64 checkasan
