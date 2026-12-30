@@ -7,6 +7,8 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.8 (2026-12-30)
+
 The memory layout has not changed, and nothing needs to be rebuilt at once.
 
 - **Fixed: a call that failed could keep memory and a file descriptor**
