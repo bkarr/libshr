@@ -2263,6 +2263,9 @@ static void test_delete_operation( void ) {
     assert( memcmp( value, result.value, result.vlength ) == 0 );
     result = shr_map_get( map, ( uint8_t * )key, klen, &buffer, &buff_size );
     assert( result.status == SH_ERR_EMPTY );
+    free( buffer );
+    status = shr_map_close( &map );
+    assert( status == SH_OK );
 }
 
 
@@ -2496,6 +2499,9 @@ static void test_put_bucket_eviction( void ) {
     assert( result.status == SH_OK );
     assert( memcmp( value, result.value, vlen ) == 0 );
     assert( prev_count + 20 == shr_map_count( map ) );
+    free( buffer );
+    status = shr_map_close( &map );
+    assert( status == SH_OK );
 }
 
 

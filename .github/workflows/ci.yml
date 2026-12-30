@@ -23,6 +23,8 @@ jobs:
       - run: uname -m && gcc --version | head -1 && nproc
       - run: make all
       - run: make check
+      - name: Unit tests under the sanitizers
+        run: make -C src checkasan
       - run: make examples
       - name: Stress harnesses
         run: sh ci/stress.sh

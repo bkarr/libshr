@@ -37,11 +37,24 @@ checkshr64: CFLAGS += $(ARCH_FLAGS) ../shared.o -o $(TESTSHR)
 checkshr64: clean test_shared
 	./$(TESTSHR)
 
+# The unit tests and the library built together with the address, leak and
+# undefined behaviour sanitizers; any report is a failure
+ASANFLAGS = -I../../include -I.. -g3 -std=gnu11 -pedantic -Wall -O0 \
+	-fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+LIBSRC = ../shared.c ../shared_int.c ../shared_q.c ../shared_map.c ../shared_skiplist.c
+
+checkasan:
+	@for i in $(TESTS); \
+	do \
+		$(CC) $(ASANFLAGS) $(ARCH_FLAGS) $$i.c $(LIBSRC) $(LIB) -o $$i.asan.out || exit 1; \
+		echo "./$$i.asan.out"; \
+		./$$i.asan.out || exit 1; \
+	done
 
 %: %.c
 	@$(CC) $< $(CFLAGS) $(LIB)
 
 clean:
-	@rm -f -- core core.* $(TESTS)
+	@rm -f -- core core.* $(TESTS) $(TESTS:=.asan.out)
 
-.PHONY: clean checkint64 checkshr64 checkq64 checkmap64 checksl64
+.PHONY: clean checkasan checkint64 checkshr64 checkq64 checkmap64 checksl64

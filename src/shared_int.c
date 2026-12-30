@@ -283,6 +283,7 @@ static sh_status_e init_base_struct(
         return SH_ERR_NOMEM;
     }
 
+    (*base)->fd = -1;
     (*base)->prot = prot;
     (*base)->flags = flags;
     return SH_OK;
@@ -326,9 +327,11 @@ static sh_status_e allocate_shared_memory(
     int rc = ftruncate( base->fd, size );
     if ( rc < 0 ) {
 
+        sh_status_e status = convert_to_status( errno );
         shm_unlink( name );
+        close( base->fd );
         base->fd = -1;
-        return convert_to_status( errno );
+        return status;
     }
 
     return SH_OK;
@@ -370,8 +373,10 @@ static sh_status_e create_extent(
     (*current)->array = mmap( 0, (*current)->size, prot, flags, fd, 0 );
     if ( (*current)->array == (void*) -1 ) {
 
+        sh_status_e status = convert_to_status( errno );
         free( *current );
-        return convert_to_status( errno );
+        *current = NULL;
+        return status;
     }
 
     return SH_OK;
@@ -1782,7 +1787,7 @@ extern sh_status_e release_mapped_memory(
         free( (*base)->current );
     }
 
-    if ( (*base)->fd > 0 ) {
+    if ( (*base)->fd >= 0 ) {
 
         close( (*base)->fd );
     }
@@ -1790,19 +1795,47 @@ extern sh_status_e release_mapped_memory(
     if ( (*base)->name ) {
 
         int rc = shm_unlink( (*base)->name );
+        free( (*base)->name );
 
         if ( rc < 0 ) {
 
             return SH_ERR_SYS;
         }
-
-        free( (*base)->name );
     }
 
     return SH_OK;
 }
 
 
+/*
+    abandon_open -- releases all that a failed open holds
+
+    Whatever has not been acquired must be NULL, or -1 for the descriptor.
+
+    returns the status for the errno value of the failure
+*/
+static sh_status_e abandon_open(
+
+    shr_base_s **base,          // address of base struct pointer-- not NULL
+    int err                     // errno value, saved before any other call
+
+)   {
+
+    close_base( *base );
+    free( *base );
+    *base = NULL;
+    return convert_to_status( err );
+}
+
+
+/*
+    map_shared_memory -- opens and maps an existing shared memory object
+
+    effects:
+
+    on error, everything the handle holds is released, the handle included,
+    and *base will be NULL
+*/
 extern sh_status_e map_shared_memory(
 
     shr_base_s **base,          // address of base struct pointer-- not NULL
@@ -1811,17 +1844,20 @@ extern sh_status_e map_shared_memory(
 
 ) {
 
-    (*base)->name = strdup( name );
+    (*base)->fd = -1;
     (*base)->prot = PROT_READ | PROT_WRITE;
     (*base)->flags = MAP_SHARED;
 
-    (*base)->fd = shm_open( (*base)->name, O_RDWR, FILE_MODE );
+    (*base)->name = strdup( name );
+    if ( (*base)->name == NULL ) {
 
+        return abandon_open( base, ENOMEM );
+    }
+
+    (*base)->fd = shm_open( (*base)->name, O_RDWR, FILE_MODE );
     if ( (*base)->fd < 0 ) {
 
-        free( *base );
-        *base = NULL;
-        return convert_to_status( errno );
+        return abandon_open( base, errno );
     }
 
     while ( true ) {
@@ -1831,10 +1867,9 @@ extern sh_status_e map_shared_memory(
 
         if ( (*base)->current->array == (void*) -1 ) {
 
-            free( (*base)->current );
-            free( *base );
-            *base = NULL;
-            return convert_to_status( errno );
+            int err = errno;
+            (*base)->current->array = NULL;     // nothing to unmap
+            return abandon_open( base, err );
         }
 
         if ( size == (*base)->current->array[ SIZE ] << SZ_SHIFT ) {
@@ -1871,7 +1906,7 @@ extern void close_base(
         free( base->current );
     }
 
-    if ( base->fd > 0 ) {
+    if ( base->fd >= 0 ) {
 
         close( base->fd );
     }
