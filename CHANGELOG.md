@@ -7,6 +7,8 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.9 (2026-12-31)
+
 Rebuild every program that uses a map with a size limit that evicts. The memory
 layout has not changed, so existing maps still work, but one that a program
 built with an older version has damaged must be created again. A program that is
