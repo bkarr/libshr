@@ -221,6 +221,49 @@ static void test_free_data_slots(void)
     test_free_data_array4(test5);
 }
 
+static shr_base_s *unopened_base(void)
+{
+    shr_base_s *base = calloc(1, sizeof(shr_base_s));
+    assert(base != NULL);
+    base->current = calloc(1, sizeof(extent_s));
+    assert(base->current != NULL);
+    base->prev = base->current;
+    return base;
+}
+
+// a handle that has mapped less than there is frees a block beyond that, which
+// another allocated: it must map it first (evict_oldest frees such a block)
+static void test_free_beyond_extent(void)
+{
+    enum { SLOTS = 4096 };
+    shr_base_s *base = NULL;
+    shr_base_s *late = unopened_base();
+    shm_unlink("basetest");
+    assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
+    init_data_allocator(base, BASE);
+    assert(map_shared_memory(&late, "basetest", sizeof(shr_base_s)) == SH_OK);
+    long mapped = late->current->slots;
+
+    view_s view = alloc_data_slots(base, SLOTS);
+    assert(view.slot > 0);
+    view = alloc_data_slots(base, SLOTS);
+    assert(view.slot >= mapped);
+    assert(late->current->slots == mapped);
+    long slot = view.slot;
+
+    assert(free_data_slots(late, slot) == SH_OK);
+    assert(late->current->slots > slot);
+    view = alloc_data_slots(base, SLOTS);
+    assert(view.slot == slot);
+
+    // a slot that is in no block of the object is refused, not written to
+    assert(free_data_slots(late, base->current->slots * 2) == SH_ERR_NOMEM);
+
+    close_base(late);
+    free(late);
+    discard_object(&base);
+}
+
 static void test_first_fit_allocation(void)
 {
     sh_status_e status;
@@ -348,16 +391,6 @@ static rlim_t soft_limit(int resource, rlim_t soft)
     return old;
 }
 
-static shr_base_s *unopened_base(void)
-{
-    shr_base_s *base = calloc(1, sizeof(shr_base_s));
-    assert(base != NULL);
-    base->current = calloc(1, sizeof(extent_s));
-    assert(base->current != NULL);
-    base->prev = base->current;
-    return base;
-}
-
 // Calls that fail give back all they hold. Memory not freed is only seen by
 // LeakSanitizer (make checkasan), descriptors are counted here.
 static void test_failures_release_all(void)
@@ -428,6 +461,7 @@ int main(void)
     test_alloc_idx_slots();
     test_first_spare_node();
     test_free_data_slots();
+    test_free_beyond_extent();
     test_first_fit_allocation();
     test_large_data_allocation();
     test_huge_data_allocation();

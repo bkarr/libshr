@@ -1345,6 +1345,17 @@ extern view_s alloc_idx_slots(
 }
 
 
+/*
+    free_data_slots -- returns a block to the free list of its size
+
+    The caller may know the block only by its slot, and never have read it: a
+    map that evicts from a full bucket takes the slot from the entry word
+    (evict_oldest). Another process may have allocated it after this one last
+    mapped the object, so it must be mapped before its size is read.
+
+    returns SH_OK, or SH_ERR_NOMEM if the block cannot be mapped; it is then
+    not freed
+*/
 extern sh_status_e free_data_slots(
 
     shr_base_s *base,   // pointer to base struct -- not NULL
@@ -1352,7 +1363,15 @@ extern sh_status_e free_data_slots(
 
 )   {
 
-    long *array = base->current->array;
+    // blocks are aligned for a DWCAS, so the second slot, which the free list
+    // uses too, is in the extent if the first is
+    view_s view = insure_in_range( base, slot );
+    if ( view.status != SH_OK ) {
+
+        return view.status;
+    }
+
+    long *array = view.extent->array;
     long count = array[ slot ];
     long index = __builtin_ctzl( count ) - 2;
     long bucket = MEM_BKT_START + ( index * 2 );

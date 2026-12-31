@@ -2923,6 +2923,82 @@ static void test_emptied_slots( void ) {
 
 
 /*
+    a handle that has mapped less of the map than there is adds to one that is
+    full: the pair that it evicts from a full bucket can lie beyond what it has
+    mapped, and must be mapped before it is freed
+*/
+static void test_evict_unmapped( void ) {
+
+    enum { ROUNDS = 40, FIRST = 1800, LAST = 40000, FEW = 600 };
+    char value[ 56 ];
+    memset( value, 1, sizeof(value) );
+    void *buffer = NULL;
+    size_t buff_size = 0;
+    int behind = 0;
+
+    // each map has another hash seed
+    for ( int i = 0; i < ROUNDS; i++ ) {
+
+        shr_map_s *map = NULL;
+        shr_map_s *late = NULL;
+        shm_unlink( "testlate" );
+        assert( shr_map_create( &map, "testlate", 786432 ) == SH_OK );
+
+        long key = 1;
+        for ( ; key < FIRST; key++ ) {
+
+            assert( shr_map_add( map, (uint8_t*) &key, sizeof(key), value, sizeof(value),
+                                 &buffer, &buff_size ).status == SH_OK );
+        }
+
+        // small blocks, so that this handle later needs no new memory, which
+        // it would have to map
+        assert( shr_map_open( &late, "testlate" ) == SH_OK );
+        for ( long k = -FEW; k < 0; k++ ) {
+
+            assert( shr_map_add( late, (uint8_t*) &k, sizeof(k), value, sizeof(long),
+                                 &buffer, &buff_size ).status == SH_OK );
+        }
+        for ( long k = -FEW; k < 0; k++ ) {
+
+            ( void ) shr_map_remove( late, (uint8_t*) &k, sizeof(k), &buffer, &buff_size );
+        }
+
+        for ( ; key < LAST; key++ ) {
+
+            assert( shr_map_add( map, (uint8_t*) &key, sizeof(key), value, sizeof(value),
+                                 &buffer, &buff_size ).status == SH_OK );
+        }
+
+        long *array = ( (shr_base_s*) map )->current->array;
+        behind += ( (shr_base_s*) late )->current->slots < array[ DATA_ALLOC ];
+        for ( long k = -FEW; k < 0; k++ ) {
+
+            assert( shr_map_add( late, (uint8_t*) &k, sizeof(k), value, sizeof(long),
+                                 &buffer, &buff_size ).status == SH_OK );
+        }
+
+        // and the map still works
+        for ( ; key < LAST + 5000; key++ ) {
+
+            assert( shr_map_add( map, (uint8_t*) &key, sizeof(key), value, sizeof(value),
+                                 &buffer, &buff_size ).status == SH_OK );
+            sm_item_s item = shr_map_get( late, (uint8_t*) &key, sizeof(key), &buffer, &buff_size );
+            assert( item.status == SH_OK );
+            assert( item.vlength == sizeof(value) );
+            assert( memcmp( item.value, value, sizeof(value) ) == 0 );
+        }
+
+        assert( shr_map_close( &late ) == SH_OK );
+        assert( shr_map_destroy( &map ) == SH_OK );
+    }
+
+    assert( behind > 0 );
+    free( buffer );
+}
+
+
+/*
     a process killed after it published an entry and before it raised COUNT
     leaves the key in a map whose count is 0
 */
@@ -3072,6 +3148,7 @@ int main( void ) {
     test_notify();
     test_read_only();
     test_emptied_slots();
+    test_evict_unmapped();
     test_count_too_low();
 
     return 0;

@@ -296,6 +296,7 @@ The atomic primitives use `__ATOMIC_ACQ_REL` (acquire on failure), which is corr
 - **Skiplist protocol changes:** the same, in `spec/shared_skiplist.qnt` and `spec/shared_skiplist_wm.qnt` and their configuration and variant files. Bump `SLVERSION` on any change to the header, node or pair layout. The model's read sites `link`, `node`, `valid`, `vword`, `copy` and `pkey` must stay ordered loads; the two full fences and the high-word-first release stores on reuse are required under ARM.
 - **Map reads:** Any new read of shared map state must be an `ALOAD`, and anything read from a pair must be confirmed by re-reading the entry word before it is used as a length, returned, or treated as "not this key".
 - **Map layout:** Bump `MPVERSION` on any change to the header, bucket, entry or index descriptor. There is no migration: older maps are rejected on open.
+- **Slots and mappings:** A slot read from shared memory may lie beyond what this handle has mapped. Go through `insure_in_range` (or `reach`) before using it as an address, even if it is only to be freed; `free_data_slots` does so itself.
 - **Shared memory expansion:** The library supports dynamic growth via `resize_extent()` and `expand()`. New allocations must be lock-free compatible.
 
 ## Features of shared_q

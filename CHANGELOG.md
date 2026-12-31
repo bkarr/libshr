@@ -7,6 +7,21 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+Rebuild every program that uses a map with a size limit that evicts. The memory
+layout has not changed, so existing maps still work, but one that a program
+built with an older version has damaged must be created again. A program that is
+not rebuilt can still damage a map for the others. Queues, skiplists, and maps
+that have no limit or that refuse when full are not affected.
+
+- **Fixed: an add or a put to a full map that evicts could crash the program, or
+  damage the map for every program that uses it.** If the bucket of the new key
+  is full and the index cannot grow, the oldest pair in it is evicted. That
+  pair's memory was freed without a check that this program had mapped so much of
+  the map: if others had made it larger meanwhile, the program read and wrote
+  beyond what it had mapped. That ended it with a segmentation fault, or changed
+  whatever was there, which could be the header of the same map. It takes a map
+  close to its limit, and a program that has not touched the newest part of it.
+
 ## 0.21.8 (2026-12-30)
 
 The memory layout has not changed, and nothing needs to be rebuilt at once.
