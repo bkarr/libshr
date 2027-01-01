@@ -7,6 +7,8 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.10 (2027-01-01)
+
 Rebuild every program that uses a skiplist, and programs that use a map for the
 fixes below. The memory layout has not changed, so existing maps and skiplists
 still work. Queues are not affected.
