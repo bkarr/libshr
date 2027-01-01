@@ -110,7 +110,7 @@ extern sh_status_e shr_map_close(
 extern sm_item_s shr_map_delete(
     shr_map_s *map,             // pointer to map structure -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size,          // pointer to size of buffer -- not NULL
     long token                  // state token
@@ -125,7 +125,7 @@ extern sh_status_e shr_map_destroy(
 extern sm_item_s shr_map_add(
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     void **buffer,              // address of buffer pointer -- not NULL
@@ -136,7 +136,7 @@ extern sm_item_s shr_map_add(
 extern sm_item_s shr_map_addv(
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     sh_vec_s *vector,           // pointer to vector of items -- not NULL
     int vcnt,                   // count of vector array -- must be >= 1
     sh_type_e repr,             // type represented by vector
@@ -153,7 +153,7 @@ extern bool shr_map_is_valid(
 extern sm_item_s shr_map_get(
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
 );
@@ -162,7 +162,7 @@ extern sm_item_s shr_map_get(
 extern sm_item_s shr_map_get_select(
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     int field,                  // ordinal of field to read -- greater than or equal to 0
     size_t offset,              // offset into field to read
     size_t length,              // length of max read length
@@ -174,7 +174,7 @@ extern sm_item_s shr_map_get_select(
 extern sm_item_s shr_map_get_attr(
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
 );
@@ -183,7 +183,7 @@ extern sm_item_s shr_map_get_attr(
 extern sm_item_s shr_map_put(
     shr_map_s *map,			    // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     void **buffer,              // address of buffer pointer -- not NULL
@@ -194,7 +194,7 @@ extern sm_item_s shr_map_put(
 extern sm_item_s shr_map_putv(
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     sh_vec_s *vector,           // pointer to vector of items -- not NULL
     int vcnt,                   // count of vector array -- must be >= 1
     sh_type_e repr,             // type represented by vector
@@ -206,7 +206,7 @@ extern sm_item_s shr_map_putv(
 extern sm_item_s shr_map_remove(
     shr_map_s *map,			    // pointer to map structure -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
 );
@@ -249,7 +249,7 @@ extern sh_status_e shr_map_wake(
 extern sm_item_s shr_map_update(
     shr_map_s *map,			    // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     void **buffer,              // address of buffer pointer -- not NULL
@@ -261,7 +261,7 @@ extern sm_item_s shr_map_update(
 extern sm_item_s shr_map_updatev(
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     sh_vec_s *vector,           // pointer to vector of items -- not NULL
     int vcnt,                   // count of vector array -- must be >= 1
     sh_type_e repr,             // type represented by vector

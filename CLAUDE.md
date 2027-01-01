@@ -143,7 +143,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 **shared memory management** (`src/shared_int.c`, `src/shared_int.h`)
 - Memory-mapped file management (`/dev/shm/` on Linux)
 - Lock-free memory allocation with bucket-based free lists
-- Dynamic expansion without locks: `expand` grows the file with `posix_fallocate` (grow-only) and each handle maps a new extent. Growth is geometric, by at least 1/8 of the current size (`GROWTH_SHIFT`), cut back to the size limit if there is one, and falls back to just the pages needed if the larger size cannot be allocated. The file is grown before the size is put in `EXPAND_SIZE` (see `spec/extent.qnt`)
+- Dynamic expansion without locks: `expand` grows the file with `posix_fallocate` (grow-only) and each handle maps a new extent. Growth is geometric, by at least 1/8 of the current size (`GROWTH_SHIFT`), cut back to the size limit if there is one, and falls back to just the pages needed (to hold the slots that are missing, not all that were asked for) if the larger size cannot be allocated. The file is grown before the size is put in `EXPAND_SIZE` (see `spec/extent.qnt`)
 - Extent-based memory tracking (linked list of mmapped regions)
 
 - Creating an object: `create_hidden_object` makes it under a name `.shr_new_*`, the type formats it, and `publish_object` writes the tag and gives it its name with `link()`. Nothing may be initialised after `publish_object`. Files are mode 0600 (`FILE_MODE`)
@@ -195,7 +195,7 @@ The same checks as the map harness, plus a walk in order with `shr_sl_next` that
 - Every link write takes a new stamp from `ID_CNTR`; every link CAS expects an unmarked word. Remove sets the dead flag in the value word (the removal), marks levels top down, full fence, then a cleanup search that seeks the node (`target.tgt`); the inserter links level 0, then upper levels, full fence, then a cleanup search if its level 0 is marked. Count 2: whoever releases last frees node and pair
 - `walk` re-reads pred's link and token after reading curr (token, prefix or K1 key, link), and restarts from the head on any difference or on a marked pred link; it unlinks marked nodes it passes
 - Reuse (`init_node`) is a run of `ASTORE`s: token, prefix, value word high then low, count, each link high then low. Every load of skiplist state is an `ALOAD`; copies are bracketed by `ORDER_READS()`
-- Eviction is a pop of the evicted end (`take_end`); the evicting thread keeps the node its release freed (any height) and reuses the victim's pair block if large enough, up to `EVICT_TRIES` (8) evictions per call
+- Eviction is a pop of the evicted end (`take_end`); the evicting thread keeps the node its release freed (any height) and reuses the victim's pair block if large enough, up to `EVICT_TRIES` (8) evictions per call. The cleanup search takes the key where it is, in the victim's pair, which the remover's share keeps until that search returns: it must be a search for that key (one past the end goes by links to the node), and must need no `malloc`
 - `next` restarts from the head for the same target (R1); a dead node is passed by continuing along level 0 from it
 
 **Threads and handles**:

@@ -24,7 +24,7 @@ check: checkshr64 checkint64 checkq64 checkmap64 checksl64
 checkmap64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o ../shared.o ../shared_map.o -o $(TESTMAP)
 checkmap64: clean test_shrmap
 	./$(TESTMAP)
-checksl64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o ../shared.o ../shared_skiplist.o -o $(TESTSL)
+checksl64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o ../shared.o ../shared_skiplist.o -Wl,--wrap=malloc -o $(TESTSL)
 checksl64: clean test_shrsl
 	./$(TESTSL)
 checkq64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o ../shared.o ../shared_q.o -o $(TESTQ)
@@ -46,7 +46,8 @@ LIBSRC = ../shared.c ../shared_int.c ../shared_q.c ../shared_map.c ../shared_ski
 checkasan:
 	@for i in $(TESTS); \
 	do \
-		$(CC) $(ASANFLAGS) $(ARCH_FLAGS) $$i.c $(LIBSRC) $(LIB) -o $$i.asan.out || exit 1; \
+		wrap=; [ $$i = $(TESTSL) ] && wrap=-Wl,--wrap=malloc; \
+		$(CC) $(ASANFLAGS) $(ARCH_FLAGS) $$i.c $(LIBSRC) $$wrap $(LIB) -o $$i.asan.out || exit 1; \
 		echo "./$$i.asan.out"; \
 		./$$i.asan.out || exit 1; \
 	done

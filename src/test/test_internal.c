@@ -371,6 +371,24 @@ static void test_huge_data_allocation(void)
     discard_object(&base);
 }
 
+static void test_allocation_up_to_limit(void)
+{
+    // 1024 slots that begin in the first page end in the third, so a limit of
+    // three pages has room for them, and one of two has not
+    for (int pages = 2; pages <= 3; pages++) {
+        shr_base_s *base = NULL;
+        shm_unlink("basetest");
+        assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
+        init_data_allocator(base, BASE);
+        assert(base->current->size == PAGE_SIZE);
+        base->current->array[MAX_SIZE] = pages * PAGE_SIZE;
+        view_s view = alloc_data_slots(base, 1024);
+        assert(view.status == (pages == 2 ? SH_ERR_NOMEM : SH_OK));
+        assert(base->current->size == (pages == 2 ? 1 : 3) * PAGE_SIZE);
+        discard_object(&base);
+    }
+}
+
 // the lowest free descriptor: higher than before if one was not closed
 static int next_fd(void)
 {
@@ -465,6 +483,7 @@ int main(void)
     test_first_fit_allocation();
     test_large_data_allocation();
     test_huge_data_allocation();
+    test_allocation_up_to_limit();
     test_failures_release_all();
 
     return 0;

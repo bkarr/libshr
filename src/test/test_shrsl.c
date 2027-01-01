@@ -536,6 +536,70 @@ static void test_read_only( void ) {
 }
 
 
+static bool no_memory = false;
+
+// the linker sends every malloc here (see Makefile)
+extern void *__real_malloc( size_t size );
+void *__wrap_malloc( size_t size );
+void *__wrap_malloc( size_t size ) {
+
+    return no_memory ? NULL : __real_malloc( size );
+}
+
+
+// A pop needs no memory of its own. Up to 0.21.9 one that had none for a copy
+// of the key could free its node while other nodes still led to it: later keys
+// went into that node, and others were lost.
+static void test_pop_without_memory( void ) {
+
+    enum { KEYS = 2000, MORE = 200 };
+    shr_sl_s *sl = NULL;
+    size_t size = 256;
+    void *buffer = malloc( size );
+    uint8_t key[ 64 ];
+
+    shm_unlink( NAME );
+    assert( shr_sl_create( &sl, NAME, 0, SL_FAIL_WHEN_FULL ) == SH_OK );
+    for ( long i = 0; i < KEYS; i++ ) {
+
+        assert( shr_sl_add( sl, key, make_key( key, i ), "value", 5 ) == SH_OK );
+    }
+
+    for ( long i = 0; i < 20; i++ ) {
+
+        no_memory = true;
+        sl_item_s low = shr_sl_pop( sl, SL_LOW, &buffer, &size );
+        no_memory = false;
+        assert( low.status == SH_OK );
+        assert( low.klength == make_key( key, i ) && memcmp( low.key, key, low.klength ) == 0 );
+
+        no_memory = true;
+        sl_item_s high = shr_sl_pop( sl, SL_HIGH, &buffer, &size );
+        no_memory = false;
+        assert( high.status == SH_OK );
+        assert( high.klength == make_key( key, KEYS - 1 - i ) && memcmp( high.key, key, high.klength ) == 0 );
+    }
+
+    for ( long i = KEYS; i < KEYS + MORE; i++ ) {
+
+        assert( shr_sl_add( sl, key, make_key( key, i ), "value", 5 ) == SH_OK );
+    }
+
+    long n = 0;
+    for ( long i = 0; i < KEYS + MORE; i++ ) {
+
+        bool popped = i < 20 || ( i >= KEYS - 20 && i < KEYS );
+        sh_status_e status = shr_sl_get( sl, key, make_key( key, i ), &buffer, &size ).status;
+        assert( status == ( popped ? SH_ERR_NO_MATCH : SH_OK ) );
+        n += !popped;
+    }
+    assert( shr_sl_count( sl ) == n );
+
+    free( buffer );
+    assert( shr_sl_destroy( &sl ) == SH_OK );
+}
+
+
 int main( void ) {
 
     test_create_error_paths();
@@ -547,6 +611,7 @@ int main( void ) {
     test_eviction( SL_EVICT_LOW );
     test_eviction( SL_EVICT_HIGH );
     test_read_only();
+    test_pop_without_memory();
 
     return 0;
 }

@@ -1156,6 +1156,22 @@ static void link_upper(
 
 
 /*
+    reach_pair -- returns pointer to a pair that cannot be freed meanwhile,
+    mapped for all its slots, or NULL
+*/
+static long *reach_pair(
+
+    shr_sl_s *sl,           // pointer to skiplist struct -- not NULL
+    long pair               // pair of a node of which the caller holds a share
+
+)   {
+
+    long *pp = reach( sl, pair, P_DATA_HDR );
+    return ( pp == NULL ) ? NULL : reach( sl, pair, ALOAD( &pp[ P_TOTAL_SLOTS ] ) );
+}
+
+
+/*
     take_end -- removes the live node at one end (E1)
 
     For a pop, item gets its key and value.  For an eviction, admit is the
@@ -1251,29 +1267,20 @@ static sh_status_e take_end(
         status = item->status;
     }
 
-    // the cleanup seeks the node by its key (S7)
-    void *kbuf = NULL;
-    size_t ksize = 0;
-    sl_item_s copy = { .status = SH_OK };
-
-    while ( fetch_pair( sl, &np[ N_VWORD ], vw, true, false, &copy, &kbuf, &ksize ) < 0 ) {
+    // The cleanup seeks the node by its key (S7).  The key is used where it
+    // is: the remover's share keeps the pair until the cleanup has returned,
+    // and nothing else would do, since only a search for that key passes
+    // every link to the node.
+    long pair = vw.low & ~VW_DEAD;
+    long *pp;
+    while ( ( pp = reach_pair( sl, pair ) ) == NULL ) {
 
         continue;
     }
 
-    if ( copy.status == SH_OK ) {
-
-        key_target( &t, copy.key, copy.klength );
-
-    } else {
-
-        // no memory for the key: a search past every node also reaches it
-        t = (target_s) { .bound = 1 };
-    }
-
+    key_target( &t, (uint8_t*) &pp[ P_DATA_HDR ], pp[ P_KEY_LENGTH ] );
     bool last = finish_remove( sl, v, np, &t );
 
-    long pair = vw.low & ~VW_DEAD;
     if ( last && kept != NULL ) {
 
         if ( block != NULL ) {
@@ -1292,7 +1299,6 @@ static sh_status_e take_end(
         free_node( sl, v, np );
     }
 
-    free( kbuf );
     return status;
 }
 

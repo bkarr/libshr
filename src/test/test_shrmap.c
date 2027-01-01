@@ -3108,6 +3108,114 @@ static void test_read_only( void ) {
 }
 
 
+// a field that cannot be stored, or a key too long to be hashed, is an argument
+// that is wrong, and nothing is stored
+static void test_invalid_arguments( void ) {
+
+    shr_map_s *map = NULL;
+    void *buffer = NULL;
+    size_t size = 0;
+    uint8_t *key = (uint8_t*) "key";
+    sh_vec_s good = { .type = SH_ASCII_T, .len = 5, .base = "value" };
+    sh_vec_s bad[] = {
+        { .type = SH_ASCII_T, .len = 5, .base = NULL },
+        { .type = SH_ASCII_T, .len = 0, .base = "value" },
+        { .type = 0, .len = 5, .base = "value" },
+    };
+
+    shm_unlink( "testargs" );
+    assert( shr_map_create( &map, "testargs", 0 ) == SH_OK );
+    assert( shr_map_add( map, key, 3, "first", 5, &buffer, &size ).status == SH_OK );
+    long token = shr_map_get( map, key, 3, &buffer, &size ).token;
+
+    for ( int i = 0; i < 3; i++ ) {
+
+        sh_vec_s two[ 2 ] = { good, bad[ i ] };
+        // one field is stored as a plain value: only a length without bytes is wrong
+        for ( int n = ( i == 0 ) ? 1 : 2; n <= 2; n++ ) {
+
+            sh_vec_s *vec = ( n == 1 ) ? &bad[ i ] : two;
+            assert( shr_map_addv( map, (uint8_t*) "new", 3, vec, n, SH_TUPLE_T, &buffer, &size ).status == SH_ERR_ARG );
+            assert( shr_map_putv( map, key, 3, vec, n, SH_TUPLE_T, &buffer, &size ).status == SH_ERR_ARG );
+            assert( shr_map_updatev( map, key, 3, vec, n, SH_TUPLE_T, &buffer, &size, token ).status == SH_ERR_ARG );
+        }
+    }
+
+    size_t far = (size_t) INT_MAX + 1;
+    assert( shr_map_add( map, key, far, "value", 5, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_addv( map, key, far, &good, 1, SH_TUPLE_T, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_put( map, key, far, "value", 5, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_putv( map, key, far, &good, 1, SH_TUPLE_T, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_update( map, key, far, "value", 5, &buffer, &size, token ).status == SH_ERR_ARG );
+    assert( shr_map_updatev( map, key, far, &good, 1, SH_TUPLE_T, &buffer, &size, token ).status == SH_ERR_ARG );
+    assert( shr_map_get( map, key, far, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_get_attr( map, key, far, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_get_select( map, key, far, 0, 0, 1, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_remove( map, key, far, &buffer, &size ).status == SH_ERR_ARG );
+    assert( shr_map_delete( map, key, far, &buffer, &size, token ).status == SH_ERR_ARG );
+
+    sm_item_s item = shr_map_get( map, key, 3, &buffer, &size );
+    assert( item.status == SH_OK && item.token == token );
+    assert( item.vlength == 5 && memcmp( item.value, "first", 5 ) == 0 );
+    assert( shr_map_count( map ) == 1 );
+
+    // an empty field on its own is an empty value
+    assert( shr_map_addv( map, (uint8_t*) "none", 4, &bad[ 1 ], 1, SH_TUPLE_T, &buffer, &size ).status == SH_OK );
+    item = shr_map_get( map, (uint8_t*) "none", 4, &buffer, &size );
+    assert( item.status == SH_OK && item.vlength == 0 );
+
+    // the fields that get_attr describes have no data, whatever the buffer held
+    sh_vec_s fields[ 2 ] = { good, good };
+    assert( shr_map_putv( map, (uint8_t*) "two", 3, fields, 2, SH_TUPLE_T, &buffer, &size ).status == SH_OK );
+    for ( int n = 1; n <= 2; n++ ) {
+
+        size = 256;
+        buffer = realloc( buffer, size );
+        memset( buffer, 0xff, size );
+        item = shr_map_get_attr( map, ( n == 1 ) ? key : (uint8_t*) "two", 3, &buffer, &size );
+        assert( item.status == SH_OK && item.vcount == n );
+        for ( int i = 0; i < n; i++ ) {
+
+            assert( item.vector[ i ].base == NULL && item.vector[ i ].len == 5 );
+        }
+    }
+
+    free( buffer );
+    assert( shr_map_destroy( &map ) == SH_OK );
+}
+
+
+// maps made at the same time have seeds of their own, and rand() goes on as
+// the caller had it
+static void test_seed( void ) {
+
+    enum { MAPS = 8 };
+    uint32_t seeds[ MAPS ];
+    srand( 42 );
+    int first = rand();
+    int second = rand();
+    srand( 42 );
+    assert( rand() == first );
+
+    for ( int i = 0; i < MAPS; i++ ) {
+
+        shr_map_s *map = NULL;
+        shm_unlink( "testseed" );
+        assert( shr_map_create( &map, "testseed", 0 ) == SH_OK );
+        seeds[ i ] = (uint32_t) ( (shr_base_s*) map )->current->array[ BASE + 2 ];
+        assert( shr_map_destroy( &map ) == SH_OK );
+    }
+
+    assert( rand() == second );
+    int same = 0;
+    for ( int i = 1; i < MAPS; i++ ) {
+
+        same += seeds[ i ] == seeds[ 0 ];
+    }
+    assert( same < MAPS - 1 );
+}
+
+
 int main( void ) {
 
     /*
@@ -3150,6 +3258,8 @@ int main( void ) {
     test_emptied_slots();
     test_evict_unmapped();
     test_count_too_low();
+    test_invalid_arguments();
+    test_seed();
 
     return 0;
 }

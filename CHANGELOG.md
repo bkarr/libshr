@@ -7,6 +7,36 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+Rebuild every program that uses a skiplist, and programs that use a map for the
+fixes below. The memory layout has not changed, so existing maps and skiplists
+still work. Queues are not affected.
+
+- **Fixed: a pop or an eviction in a skiplist could lose keys when memory ran
+  out.** `shr_sl_pop`, and an add or a put that evicts, made a private copy of
+  the key that they take out. If `malloc` failed there, the node was freed
+  while others still led to it. Its next use for another key then broke the
+  order of the skiplist, for every program that uses it: `shr_sl_get` no longer
+  found keys that were there, and a walk left most of them out. They now need
+  no memory of their own. A skiplist that this has happened to must be created
+  again.
+- **Fixed: near its size limit, a map or a skiplist could be refused
+  memory that it still had.** To grow, it asked for all of the slots that it
+  needed and not only for those that were missing, so a large value, or a larger
+  index, could be refused, or others evicted for it, although it fitted.
+- **Fixed: `shr_map_addv`, `shr_map_putv` and `shr_map_updatev` crashed if their
+  only field had a length and a NULL `base`.** They now return `SH_ERR_ARG`.
+- **Changed: for several fields, one that has no type, no length or a NULL
+  `base` is now `SH_ERR_ARG` too**, as described and as in a queue. It was
+  `SH_ERR_NOMEM`, which also means that the map is full. A single field may
+  still be empty.
+- Fixed: a key of 2^31 bytes or more made the map functions read outside the
+  key. It is now `SH_ERR_ARG`.
+- Fixed: creating a map called `srand`, so that the program's own `rand()`
+  began again, and maps created in the same second had the same hash seed. The
+  seed now comes from the system.
+- Fixed: the fields that `shr_map_get_attr` describes had whatever was in the
+  buffer as their `base`. It is now NULL.
+
 ## 0.21.9 (2026-12-31)
 
 Rebuild every program that uses a map with a size limit that evicts. The memory

@@ -734,20 +734,20 @@ extern view_s resize_extent(
 
 /*
     calculate_realloc_size -- calculate page size needed based on
-    requested number of slots
+    number of slots missing
 
     returns new page aligned size
 */
 static long calculate_realloc_size(
 
     extent_s *extent,   // pointer to current extent -- not NULL
-    long slots          // number of slots to allocate
+    long slots          // number of slots to add
 
 )   {
 
-    // divide by page size
+    // divide by page size, rounding up
     long current_pages = extent->size >> PAGE_SHIFT;
-    long needed_pages = ( (slots << SZ_SHIFT) >> PAGE_SHIFT ) + 1;
+    long needed_pages = ( (slots << SZ_SHIFT) + PAGE_SIZE - 1 ) >> PAGE_SHIFT;
     return ( current_pages + needed_pages ) * PAGE_SIZE;
 }
 
@@ -811,7 +811,7 @@ extern view_s expand(
 
     shr_base_s *base,   // pointer to base struct -- not NULL
     extent_s *extent,   // pointer to current extent -- not NULL
-    long slots          // number of slots to allocate
+    long slots          // number of slots to add
 
 )   {
 
@@ -983,7 +983,9 @@ static inline view_s insure_fit(
 
     while ( end >= view.extent->slots ) {
 
-        view = expand( (shr_base_s*) base, view.extent, slots );
+        // only what is missing: to ask for all of the slots would refuse,
+        // near a size limit, a request that fits
+        view = expand( (shr_base_s*) base, view.extent, end + 1 - view.extent->slots );
 
         if ( view.status != SH_OK ) {
 

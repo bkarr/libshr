@@ -427,6 +427,34 @@ static long *reach(
 }
 
 
+/*
+    random_seed -- a hash seed for a new map
+
+    The seed comes from the system, so that maps created at the same time do
+    not share one, and rand() is left as the caller had it.  Where the system
+    has no getrandom, or has nothing yet, the clock and the process decide.
+*/
+static uint32_t random_seed( void )
+{
+
+    uint32_t seed;
+
+#ifdef SYS_getrandom
+    if ( syscall( SYS_getrandom, &seed, sizeof(seed), 1 /* GRND_NONBLOCK */ ) == sizeof(seed) ) {
+
+        return seed;
+    }
+#endif
+
+    struct timespec now;
+    clock_gettime( CLOCK_REALTIME, &now );
+    uint64_t mix = ( (uint64_t) now.tv_sec << 30 ) ^ (uint64_t) now.tv_nsec ^ ( (uint64_t) getpid() << 40 );
+    mix *= 0x9e3779b97f4a7c15UL;
+    seed = (uint32_t) ( mix >> 32 );
+    return seed;
+}
+
+
 static sh_status_e format_as_map(
 
     shr_map_s *map,         // pointer to map struct -- not NULL
@@ -457,8 +485,7 @@ static sh_status_e format_as_map(
     array[ desc + TBL_SEGS ] = seg.slot;
     array[ CURRENT_IDX ] = desc;
     array[ PREV_IDX ] = desc;
-    srand( time(NULL) );
-    array[ SEED ] = (uint32_t) rand();
+    array[ SEED ] = random_seed();
     if ( when_full == SM_FAIL_WHEN_FULL ) {
 
         array[ SEED ] |= FAIL_WHEN_FULL;
@@ -984,11 +1011,61 @@ static inline long entry_slots(
 }
 
 
+/*
+    valid_key -- true if a key has a length that can be hashed
+*/
+static inline bool valid_key(
+
+    uint8_t *key,           // pointer to key
+    size_t klength          // length of key
+
+)   {
+
+    return key != NULL && klength != 0 && klength <= INT_MAX;
+}
+
+
+/*
+    valid_vector -- true if every field of a vector can be stored
+
+    A single field is stored as a plain value, which may be empty.
+*/
+static bool valid_vector(
+
+    sh_vec_s *vector,       // pointer to vector of items
+    int vcnt                // count of vector array
+
+)   {
+
+    if ( vector == NULL || vcnt < 1 ) {
+
+        return false;
+    }
+
+    if ( vcnt == 1 ) {
+
+        return vector[ 0 ].base != NULL || vector[ 0 ].len == 0;
+    }
+
+    for ( int i = 0; i < vcnt; i++ ) {
+
+        if ( vector[ i ].type <= 0 ||
+             vector[ i ].len == 0 ||
+             vector[ i ].base == NULL ) {
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
 static long copy_kv_pair(
 
     shr_map_s *map,             // pointer to map struct
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     sh_type_e type,             // data type
@@ -1048,28 +1125,13 @@ static long copy_kv_vector(
 
     shr_map_s *map,     // pointer to map struct
     uint8_t *key,       // pointer to key -- not NULL
-    size_t klength,     // length of key -- greater than 0
-    sh_vec_s *vector,   // pointer to vector of items -- not NULL
+    size_t klength,     // length of key -- greater than 0, at most INT_MAX
+    sh_vec_s *vector,   // pointer to vector of items -- valid_vector
     int vcnt,           // count of vector array -- must be >= 2
     sh_type_e type,     // type represented by vector
     long *size          // total size of data in slots
 
 )   {
-
-    if ( map == NULL || vector == NULL || vcnt < 2 ) {
-
-        return -1;
-    }
-
-    for ( int i = 0; i < vcnt; i++ ) {
-
-        if ( vector[i].type <= 0 ||
-             vector[i].len <= 0  ||
-             vector[i].base == NULL ) {
-
-            return -1;
-        }
-    }
 
     long kslots = calc_data_slots( klength );
     long vslots = calc_vector_slots( vector, vcnt );
@@ -1257,7 +1319,7 @@ static probe_e probe(
     long *bkt,          // bucket
     long hash,          // hash of key
     uint8_t *key,       // pointer to key -- not NULL
-    size_t klength,     // length of key -- greater than 0
+    size_t klength,     // length of key -- greater than 0, at most INT_MAX
     probe_s *pr         // result
 
 )   {
@@ -1420,6 +1482,7 @@ static fetch_e fetch_pair(
 
             item->vector[ 0 ].type = type;
             item->vector[ 0 ].len = dlen;
+            item->vector[ 0 ].base = NULL;
 
         } else {
 
@@ -1440,6 +1503,7 @@ static fetch_e fetch_pair(
 
                 item->vector[ i ].type = (sh_type_e) ftype;
                 item->vector[ i ].len = flen;
+                item->vector[ i ].base = NULL;
                 pos += 2 + calc_data_slots( flen );
             }
         }
@@ -2279,7 +2343,7 @@ static sm_item_s map_store(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     long pair_slot,             // k/v pair, private to this thread
     store_e mode,               // add, put or update
     long token,                 // ST_UPDATE: state token required
@@ -2440,7 +2504,7 @@ static sm_item_s map_take(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     long token,                 // state token required, or 0 for any
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
@@ -2522,7 +2586,7 @@ static sm_item_s map_lookup(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     const fetch_s *what,        // what to read
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
@@ -3125,7 +3189,7 @@ static void say_if_empty(
 extern sm_item_s shr_map_delete(
     shr_map_s *map,			    // pointer to map structure -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size,          // pointer to size of buffer -- not NULL
     long token                  // state token
@@ -3133,8 +3197,7 @@ extern sm_item_s shr_map_delete(
 )   {
 
     if (map == NULL ||
-        key == NULL ||
-        klength == 0 ||
+        !valid_key( key, klength ) ||
         buffer == NULL ||
         buff_size == NULL ||
         ( *buffer != NULL && *buff_size == 0 ) ||
@@ -3356,7 +3419,7 @@ extern sm_item_s shr_map_add(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     void **buffer,              // address of buffer pointer -- not NULL
@@ -3365,8 +3428,7 @@ extern sm_item_s shr_map_add(
 )   {
 
     if ( map == NULL || 
-         key == NULL || 
-         klength == 0 || 
+         !valid_key( key, klength ) ||
          value == NULL || 
          vlength == 0 || 
          buffer == NULL ||
@@ -3412,8 +3474,9 @@ extern sm_item_s shr_map_add(
     returns sh_status_e:
 
     SH_OK               on success
-    SH_ERR_ARG          if pointer to map struct, key, or value is NULL, key length
-                        or value length equals 0, or if buffer address or buff_size
+    SH_ERR_ARG          if pointer to map struct, key, or vector is NULL, key length
+                        equals 0, vcnt is < 1, or a field has a length and a NULL
+                        base, or is one of several and has no type or length, or if buffer address or buff_size
                         pointer is NULL, or if buffer is not NULL and buff_size is 0
 	SH_ERR_NOMEM	    failed memory allocation
     SH_ERR_CONFLICT     if key/value pair already exists in map
@@ -3423,7 +3486,7 @@ extern sm_item_s shr_map_addv(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     sh_vec_s *vector,           // pointer to vector of items -- not NULL
     int vcnt,                   // count of vector array -- must be >= 1
     sh_type_e repr,             // type represented by vector
@@ -3433,10 +3496,8 @@ extern sm_item_s shr_map_addv(
 )   {
 
     if ( map == NULL || 
-         key == NULL || 
-         klength == 0 || 
-         vector == NULL || 
-         vcnt < 1 || 
+         !valid_key( key, klength ) ||
+         !valid_vector( vector, vcnt ) ||
          buffer == NULL ||
          buff_size == NULL || 
          ( *buffer != NULL && *buff_size == 0 ) ) {
@@ -3522,15 +3583,14 @@ extern sm_item_s shr_map_get(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
                                 
 )   {
 
     if (map == NULL ||
-        key == NULL ||
-        klength == 0 ||
+        !valid_key( key, klength ) ||
         buffer == NULL ||
         buff_size == NULL ||
         ( *buffer != NULL && *buff_size == 0 ) ) {
@@ -3827,7 +3887,7 @@ extern sm_item_s shr_map_get_select(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     int ordinal,                // vector ordinal to read -- greater than or equal to 0
     size_t offset,              // offset into field to read
     size_t length,              // length of max read length
@@ -3837,8 +3897,7 @@ extern sm_item_s shr_map_get_select(
     )   {
 
     if (map == NULL ||
-        key == NULL ||
-        klength == 0 ||
+        !valid_key( key, klength ) ||
         buffer == NULL ||
         buff_size == NULL ||
         ( *buffer != NULL && *buff_size == 0 ) ) {
@@ -3861,8 +3920,8 @@ extern sm_item_s shr_map_get_select(
     in vector without any pointers to data
 
     The function finds value that matches the key, and builds the vector with 
-    the field lengths without returning field data or initializing data pointers 
-    in vector fields.
+    the field lengths without returning field data.  The data pointers in the
+    vector fields are NULL.
 
     returns sh_status_e:
 
@@ -3877,15 +3936,14 @@ extern sm_item_s shr_map_get_attr(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
 
 )   {
 
     if ( map == NULL ||
-         key == NULL ||
-         klength == 0 ||
+         !valid_key( key, klength ) ||
          buffer == NULL ||
          buff_size == NULL ||
          ( *buffer != NULL && *buff_size == 0 ) ) {
@@ -3923,7 +3981,7 @@ extern sm_item_s shr_map_put(
 
     shr_map_s *map,			    // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     void **buffer,              // address of buffer pointer -- not NULL
@@ -3932,8 +3990,7 @@ extern sm_item_s shr_map_put(
 )   {
 
     if ( map == NULL || 
-         key == NULL || 
-         klength == 0 || 
+         !valid_key( key, klength ) ||
          value == NULL || 
          vlength == 0 || 
          buffer == NULL ||
@@ -3981,8 +4038,9 @@ extern sm_item_s shr_map_put(
     returns sh_status_e:
 
     SH_OK           on success
-    SH_ERR_ARG      if pointer to map struct, key, or value is NULL, key length
-                    or value length equals 0, or if buffer address or buff_size
+    SH_ERR_ARG      if pointer to map struct, key, or vector is NULL, key length
+                    equals 0, vcnt is < 1, or a field has a length and a NULL
+                    base, or is one of several and has no type or length, or if buffer address or buff_size
                     pointer is NULL, or if buffer is not NULL and buff_size is 0
 	SH_ERR_NOMEM	failed memory allocation
     SH_ERR_ACCESS   the handle was opened with SM_READ_ONLY
@@ -3991,7 +4049,7 @@ extern sm_item_s shr_map_putv(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     sh_vec_s *vector,           // pointer to vector of items -- not NULL
     int vcnt,                   // count of vector array -- must be >= 1
     sh_type_e repr,             // type represented by vector
@@ -4001,10 +4059,8 @@ extern sm_item_s shr_map_putv(
 )   {
 
     if ( map == NULL || 
-         key == NULL || 
-         klength == 0 || 
-         vector == NULL || 
-         vcnt < 1 || 
+         !valid_key( key, klength ) ||
+         !valid_vector( vector, vcnt ) ||
          buffer == NULL ||
          buff_size == NULL || 
          ( *buffer != NULL && *buff_size == 0 ) ) {
@@ -4071,7 +4127,7 @@ extern sm_item_s shr_map_update(
 
     shr_map_s *map,			    // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void *value,                // pointer to value -- not NULL
     size_t vlength,             // length of value -- greater than 0
     void **buffer,              // address of buffer pointer -- not NULL
@@ -4081,8 +4137,7 @@ extern sm_item_s shr_map_update(
 )   {
 
     if ( map == NULL || 
-         key == NULL || 
-         klength == 0 || 
+         !valid_key( key, klength ) ||
          value == NULL || 
          vlength == 0 || 
          buffer == NULL ||
@@ -4129,8 +4184,9 @@ extern sm_item_s shr_map_update(
     returns sh_status_e:
 
     SH_OK               on success
-    SH_ERR_ARG          if pointer to map struct, key, or value is NULL, key length
-                        or value length equals 0, or if buffer address or buff_size
+    SH_ERR_ARG          if pointer to map struct, key, or vector is NULL, key length
+                        equals 0, vcnt is < 1, or a field has a length and a NULL
+                        base, or is one of several and has no type or length, or if buffer address or buff_size
                         pointer is NULL, or if buffer is not NULL and buff_size is 0,
                         or if token is 0
 	SH_ERR_NOMEM	    failed memory allocation
@@ -4142,7 +4198,7 @@ extern sm_item_s shr_map_updatev(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     sh_vec_s *vector,           // pointer to vector of items -- not NULL
     int vcnt,                   // count of vector array -- must be >= 1
     sh_type_e repr,             // type represented by vector
@@ -4153,10 +4209,8 @@ extern sm_item_s shr_map_updatev(
 )   {
 
     if ( map == NULL || 
-         key == NULL || 
-         klength == 0 || 
-         vector == NULL || 
-         vcnt < 1 || 
+         !valid_key( key, klength ) ||
+         !valid_vector( vector, vcnt ) ||
          buffer == NULL ||
          buff_size == NULL || 
          ( *buffer != NULL && *buff_size == 0 ) ||
@@ -4222,15 +4276,14 @@ extern sm_item_s shr_map_remove(
 
     shr_map_s *map,			    // pointer to map structure -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
-    size_t klength,             // length of key -- greater than 0
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
     void **buffer,              // address of buffer pointer -- not NULL
     size_t *buff_size           // pointer to size of buffer -- not NULL
 
 )   {
 
     if (map == NULL ||
-        key == NULL ||
-        klength == 0 ||
+        !valid_key( key, klength ) ||
         buffer == NULL ||
         buff_size == NULL ||
         ( *buffer != NULL && *buff_size == 0 ) ) {
