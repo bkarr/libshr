@@ -7,6 +7,35 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+Rebuild every program that uses libshr. The memory layout has not changed, so
+existing queues, maps and skiplists still work, but a skiplist or a map that
+the first two faults have damaged must be created again. A program that is not
+rebuilt can still damage them for the others.
+
+- **Fixed: `shr_sl_remove` could break a skiplist if its key was in the buffer
+  that it returns the value in**, as the key that `shr_sl_next` gives is. The
+  value was copied over the key before the node was unlinked by that key, so the
+  node was freed while others still led to it. Later calls then did not return,
+  or did not find keys that were there, in every program that uses the skiplist.
+  One thread that walks a skiplist and removes what it finds was enough, if the
+  keys have the same first 8 bytes.
+- **Fixed: the same with a map could add a key twice, or not find it.** A call
+  given a key in its own buffer, as `shr_map_scan` leaves it there, and that had
+  to look again because another thread or process changed the value, then looked
+  for something else. All calls of maps and skiplists may now be given a key that
+  is in the buffer. They then need a little memory for a copy of it, and return
+  `SH_ERR_NOMEM` if there is none; `shr_sl_remove` does not.
+- **Fixed: two calls of `shr_q_event` at once could end the program** with a
+  failed assertion in `insure_in_range`.
+- **Fixed: a remove from a queue that had no memory for the item lost it** and
+  returned `SH_OK` with a NULL value. It now returns `SH_ERR_NOMEM`, and the item
+  stays on the queue. So it does if the memory of the item cannot be mapped, when
+  the item was lost too and the queue reported as empty.
+- **Fixed: creating a queue, map or skiplist ended the program with SIGBUS if
+  `/dev/shm` was full.** It now returns `SH_ERR_NOMEM`. Other calls that fail for
+  want of room there return that too, and no longer `SH_ERR_STATE`.
+- `shrq_killtest` also stops a read of an event while another takes it.
+
 ## 0.21.10 (2027-01-01)
 
 Rebuild every program that uses a skiplist, and programs that use a map for the

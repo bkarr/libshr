@@ -56,7 +56,7 @@ enum shr_int_constants
     SH_ERR_ACCESS   permission denied or operation not permitted
     SH_ERR_EXIST    no such file or file exists
     SH_ERR_SYS      input/output error or too many open files
-    SH_ERR_NOMEM    not enough memory
+    SH_ERR_NOMEM    not enough memory, or no room in /dev/shm
     SH_ERR_PATH     problem with name too long, or with path
     SH_ERR_STATE    errno value not recognized
 */
@@ -83,6 +83,7 @@ extern sh_status_e convert_to_status(
             return SH_ERR_EXIST;
 
         case ENOMEM :
+        case ENOSPC :
 
             return SH_ERR_NOMEM;
 
@@ -290,6 +291,35 @@ static sh_status_e init_base_struct(
 }
 
 /*
+    grow_file -- grow the backing file to at least size bytes
+
+    Uses posix_fallocate, which is GROW-ONLY: it never shrinks a file that is
+    already large enough. Plain ftruncate is absolute, so a thread working
+    from a stale smaller size could shrink the file below a SIZE another
+    thread already published, leaving an extent mapped past end-of-file ->
+    SIGBUS on access.
+
+    It also reserves the memory. After an ftruncate alone the first store to a
+    page raises SIGBUS if /dev/shm is full.
+
+    returns 0 if the file is now at least size bytes, otherwise an errno value
+*/
+static int grow_file(
+
+    int fd,             // descriptor of shared memory object
+    long size           // size in bytes
+
+)   {
+
+    int frc;
+    while ( ( frc = posix_fallocate( fd, 0, size ) ) == EINTR ) {
+        ; /* interrupted -- retry */
+    }
+    return frc;
+}
+
+
+/*
     allocate_shared_memory -- creates and sets initial size of shared memory object
 
     effects:
@@ -302,6 +332,7 @@ static sh_status_e init_base_struct(
     SH_OK           successful open and sizing
     SH_ERR_PATH     invalid path name
     SH_ERR_EXIST    shared object already exists
+    SH_ERR_NOMEM    no room for it in /dev/shm
 */
 static sh_status_e allocate_shared_memory(
 
@@ -323,11 +354,11 @@ static sh_status_e allocate_shared_memory(
         return convert_to_status( errno );
     }
 
-    // set initial size
-    int rc = ftruncate( base->fd, size );
-    if ( rc < 0 ) {
+    // set initial size, with memory for all of it
+    int err = grow_file( base->fd, size );
+    if ( err != 0 ) {
 
-        sh_status_e status = convert_to_status( errno );
+        sh_status_e status = convert_to_status( err );
         shm_unlink( name );
         close( base->fd );
         base->fd = -1;
@@ -774,32 +805,6 @@ static long calculate_growth_size(
 
 
 /*
-    grow_file -- grow the backing file to at least size bytes
-
-    Uses posix_fallocate, which is GROW-ONLY: it never shrinks a file that is
-    already large enough. Plain ftruncate is absolute, so a thread working
-    from a stale smaller size could shrink the file below a SIZE another
-    thread already published, leaving an extent mapped past end-of-file ->
-    SIGBUS on access.
-
-    returns true if the file is now at least size bytes
-*/
-static bool grow_file(
-
-    shr_base_s *base,   // pointer to base struct -- not NULL
-    long size           // size in bytes
-
-)   {
-
-    int frc;
-    while ( ( frc = posix_fallocate( base->fd, 0, size ) ) == EINTR ) {
-        ; /* interrupted -- retry */
-    }
-    return frc == 0;
-}
-
-
-/*
     expand -- expand the shared memory object without locking
 
     returns view_s where view.status:
@@ -854,9 +859,9 @@ extern view_s expand(
     // Grow the backing file BEFORE the size is put in EXPAND_SIZE, so that
     // EXPAND_SIZE never names a size the file does not have. If the larger
     // size cannot be had, settle for what the request needs.
-    if ( !grow_file( base, size ) ) {
+    if ( grow_file( base->fd, size ) != 0 ) {
 
-        if ( size == minimum || !grow_file( base, minimum ) ) {
+        if ( size == minimum || grow_file( base->fd, minimum ) != 0 ) {
 
             view.status = SH_ERR_NOMEM;
             return view;

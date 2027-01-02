@@ -31,6 +31,7 @@ THE SOFTWARE.
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1537,6 +1538,73 @@ static void test_prod(void)
 }
 
 
+static bool no_memory = false;
+
+// the linker sends every malloc here (see Makefile)
+extern void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size);
+void *__wrap_malloc(size_t size)
+{
+    return no_memory ? NULL : __real_malloc(size);
+}
+
+
+// A remove that has no memory for an item leaves it on the queue. Up to 0.21.10
+// it took the item, lost it, and returned SH_OK.
+static void test_remove_without_memory(bool lifo)
+{
+    shr_q_s *q = NULL;
+    void *buffer = NULL;
+    size_t size = 0;
+    char big[1000];
+    struct timespec moment = { 0, 1000000 };
+
+    memset(big, 'b', sizeof(big));
+    shm_unlink("testq");
+    assert(shr_q_create(&q, "testq", 0, SQ_READWRITE) == SH_OK);
+    if (lifo) {
+        assert(shr_q_level(q, 1) == SH_OK);
+        assert(shr_q_limit_lifo(q, true) == SH_OK);
+    }
+    assert(shr_q_add(q, "first", 5) == SH_OK);
+    assert(shr_q_add(q, big, sizeof(big)) == SH_OK);    // on the stack if lifo
+
+    no_memory = true;
+    for (int i = 0; i < 10; i++) {
+        assert(shr_q_remove(q, &buffer, &size).status == SH_ERR_NOMEM);
+        assert(shr_q_remove_wait(q, &buffer, &size).status == SH_ERR_NOMEM);
+        assert(shr_q_remove_timedwait(q, &buffer, &size, &moment).status == SH_ERR_NOMEM);
+        assert(buffer == NULL && size == 0);
+    }
+    no_memory = false;
+    assert(shr_q_count(q) == 2);
+
+    sq_item_s item = shr_q_remove(q, &buffer, &size);
+    assert(item.status == SH_OK);
+    assert(item.length == (lifo ? sizeof(big) : 5));
+    assert(memcmp(item.value, lifo ? big : "first", item.length) == 0);
+    free(buffer);
+
+    // a buffer that is large enough needs no memory, one that is not does
+    size = 16;
+    buffer = malloc(size);
+    no_memory = true;
+    assert(shr_q_remove(q, &buffer, &size).status == SH_ERR_NOMEM);
+    no_memory = false;
+    assert(shr_q_count(q) == 1);
+    free(buffer);
+    size = 4096;
+    buffer = malloc(size);
+    no_memory = true;
+    item = shr_q_remove(q, &buffer, &size);
+    no_memory = false;
+    assert(item.status == SH_OK && item.length == (lifo ? 5 : sizeof(big)));
+    assert(shr_q_remove(q, &buffer, &size).status == SH_ERR_EMPTY);
+    free(buffer);
+    assert(shr_q_destroy(&q) == SH_OK);
+}
+
+
 int main(void)
 {
     set_signal_handlers();
@@ -1589,6 +1657,8 @@ int main(void)
     test_two_adds_at_once(false);
     test_two_adds_at_once(true);
     test_prod();
+    test_remove_without_memory(false);
+    test_remove_without_memory(true);
 
     return 0;
 }

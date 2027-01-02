@@ -215,7 +215,7 @@ typedef struct shr_base {
 
 1. **Bump Allocation** (`alloc_new_data`)
    - Advances `DATA_ALLOC` pointer atomically using CAS
-   - Expands shared memory via `ftruncate` if needed
+   - Expands shared memory via `posix_fallocate` if needed
    - Creates new extent via `mmap` when size changes
 
 2. **Bucket-Based Reallocation** (`realloc_data_slots`, `free_data_slots`)
@@ -264,7 +264,7 @@ Used for free lists and queue management:
 When more memory is needed:
 
 1. `expand()` calculates new size (page-aligned)
-2. `ftruncate()` extends the shared memory file
+2. `posix_fallocate()` extends the shared memory file and reserves the memory
 3. `resize_extent()` creates new extent via `mmap`
 4. New extent linked to end of extent list
 5. `base->current` updated atomically via CAS
@@ -385,6 +385,8 @@ Each queue node occupies 4 slots (`NODE_SIZE`):
    - Loop until successful:
      - If STACK_HEAD != 0: lifo_remove() from stack
      - Else: fifo_remove() from head
+     - Both call reserve_buffer() before they unlink the item: without memory
+       for it they return SH_ERR_NOMEM, and it stays on the queue
    - safely_copy_data() - copy to caller's buffer
    - post_process_deq() - free slots, handle events
 5. enq_release_gate() - post ENQ_SEM, to wake a sleeper

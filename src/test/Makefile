@@ -27,10 +27,10 @@ checkmap64: clean test_shrmap
 checksl64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o ../shared.o ../shared_skiplist.o -Wl,--wrap=malloc -o $(TESTSL)
 checksl64: clean test_shrsl
 	./$(TESTSL)
-checkq64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o ../shared.o ../shared_q.o -o $(TESTQ)
+checkq64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o ../shared.o ../shared_q.o -Wl,--wrap=malloc -o $(TESTQ)
 checkq64: clean test_shrq
 	./$(TESTQ)
-checkint64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o -o $(TESTINT)
+checkint64: CFLAGS += $(ARCH_FLAGS) ../shared_int.o -Wl,--wrap=posix_fallocate -o $(TESTINT)
 checkint64: clean test_internal
 	./$(TESTINT)
 checkshr64: CFLAGS += $(ARCH_FLAGS) ../shared.o -o $(TESTSHR)
@@ -46,7 +46,11 @@ LIBSRC = ../shared.c ../shared_int.c ../shared_q.c ../shared_map.c ../shared_ski
 checkasan:
 	@for i in $(TESTS); \
 	do \
-		wrap=; [ $$i = $(TESTSL) ] && wrap=-Wl,--wrap=malloc; \
+		case $$i in \
+		$(TESTSL)|$(TESTQ)) wrap=-Wl,--wrap=malloc ;; \
+		$(TESTINT)) wrap=-Wl,--wrap=posix_fallocate ;; \
+		*) wrap= ;; \
+		esac; \
 		$(CC) $(ASANFLAGS) $(ARCH_FLAGS) $$i.c $(LIBSRC) $$wrap $(LIB) -o $$i.asan.out || exit 1; \
 		echo "./$$i.asan.out"; \
 		./$$i.asan.out || exit 1; \

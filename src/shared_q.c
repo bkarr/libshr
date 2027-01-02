@@ -1247,17 +1247,27 @@ static void clear_empty_timestamp(
 }
 
 
-static sh_status_e resize_buffer(
+// bytes of an item that are copied to the buffer, the vector after them aside
+static inline long copied_size(
 
-    long *array,        // pointer to queue array
-    long data_slot,     // data item index
-    void **buffer,      // address of buffer pointer, or NULL
-    size_t *buff_size,  // pointer to length of buffer if buffer present
-    long size           // required size of data
+    long slots          // slots of the item's block
 
 )   {
 
-    long total = size + array[ data_slot + VEC_CNT ] * sizeof(sh_vec_s);
+    return ( slots << SZ_SHIFT ) - sizeof(long);
+}
+
+
+static sh_status_e resize_buffer(
+
+    void **buffer,      // address of buffer pointer -- not NULL
+    size_t *buff_size,  // pointer to length of buffer -- not NULL
+    long slots,         // slots of the item's block
+    long vcnt           // number of its fields
+
+)   {
+
+    long total = copied_size( slots ) + vcnt * sizeof(sh_vec_s);
     if ( *buffer && *buff_size < total ) {
 
         free( *buffer );
@@ -1314,34 +1324,86 @@ static void initialize_item_vector(
 }
 
 
+/*
+    reserve_buffer -- makes the buffer large enough for an item still on its list
+
+    An item is taken off its list only when nothing can fail any more, so that
+    one for which there is no memory stays for the next remove. The block may be
+    freed and reused at any moment, so what it says of its size is used only if
+    the list's head and its counter are afterwards still what they were: of two
+    plain loads the head may be the older one on ARM.
+
+    returns sh_status_e:
+
+    SH_OK           the item is mapped, and the buffer is large enough for it
+    SH_RETRY        the head has moved
+    SH_ERR_NOMEM    no memory for the buffer, or to map the item
+*/
+static sh_status_e reserve_buffer(
+
+    shr_q_s *q,         // pointer to queue -- not NULL
+    long data_slot,     // data item index, as read from the first node
+    long first,         // HEAD or STACK_HEAD, its counter in the next
+    long head,          // head as read, before the node it names
+    long gen,           // counter as read, before the node
+    void **buffer,      // address of buffer pointer -- not NULL
+    size_t *buff_size   // pointer to length of buffer -- not NULL
+
+)   {
+
+    if ( data_slot < HDR_END ) {
+
+        return SH_RETRY;
+    }
+
+    view_s view = insure_in_range( (shr_base_s*) q, data_slot + DATA_HDR - 1 );
+    long slots = 0;
+    long vcnt = 0;
+
+    if ( view.slot != 0 ) {
+
+        slots = ALOAD( &view.extent->array[ data_slot + DATA_SLOTS ] );
+        vcnt = ALOAD( &view.extent->array[ data_slot + VEC_CNT ] );
+    }
+
+    ORDER_READS();      // as in read_first_item (qhw_reuse_no_fence)
+
+    if ( ALOAD( &q->current->array[ first + 1 ] ) != gen ||
+         ALOAD( &q->current->array[ first ] ) != head ) {
+
+        return SH_RETRY;
+    }
+
+    if ( view.slot == 0 ||
+         insure_in_range( (shr_base_s*) q, data_slot + slots - 1 ).slot == 0 ) {
+
+        return SH_ERR_NOMEM;
+    }
+
+    return resize_buffer( buffer, buff_size, slots, vcnt );
+}
+
+
+// the buffer is large enough: see reserve_buffer
 static void copy_to_buffer(
 
     long *array,        // pointer to queue array -- not NULL
     long data_slot,     // data item index
     sq_item_s *item,    // pointer to item -- not NULL
-    void **buffer,      // address of buffer pointer, or NULL
-    size_t *buff_size   // pointer to length of buffer if buffer present
+    void *buffer        // buffer -- not NULL
 
 )   {
 
-    long size = ( array[ data_slot + DATA_SLOTS ] << SZ_SHIFT ) - sizeof(long);
-    sh_status_e status = resize_buffer( array, data_slot, buffer, buff_size, size );
-
-    if ( status != SH_OK ) {
-
-        item->status = SH_ERR_NOMEM;
-        return;
-    }
-
-    memcpy( *buffer, &array[ data_slot + 1 ], size );
-    item->buffer = *buffer;
+    long size = copied_size( array[ data_slot + DATA_SLOTS ] );
+    memcpy( buffer, &array[ data_slot + 1 ], size );
+    item->buffer = buffer;
     item->buf_size = size;
     item->type = array[ data_slot + TYPE ];
     item->length = array[ data_slot + DATA_LENGTH ];
-    item->timestamp = *buffer;
-    item->value = (uint8_t*) *buffer + ( ( DATA_HDR - 1 ) * sizeof(long) );
+    item->timestamp = buffer;
+    item->value = (uint8_t*) buffer + ( ( DATA_HDR - 1 ) * sizeof(long) );
     item->vcount = array[ data_slot + VEC_CNT ];
-    item->vector = (sh_vec_s*) ( (uint8_t*) *buffer + size );
+    item->vector = (sh_vec_s*) ( (uint8_t*) buffer + size );
 
     if ( item->vcount == 1 ) {
 
@@ -1390,9 +1452,20 @@ static long remove_top(
 }
 
 
+#define NO_ROOM ( -1 )      // no data slot: no memory for the item
+
+
+/*
+    lifo_remove -- take the first item off the stack
+
+    returns its data slot, 0 to look again, or NO_ROOM if there is no memory for
+    it: it is then still there
+*/
 static long lifo_remove(
 
-    shr_q_s *q          // pointer to queue
+    shr_q_s *q,         // pointer to queue
+    void **buffer,      // address of buffer pointer -- not NULL
+    size_t *buff_size   // pointer to length of buffer -- not NULL
 
 )   {
 
@@ -1426,6 +1499,14 @@ static long lifo_remove(
         return 0;   // try again
     }
 
+    sh_status_e status = reserve_buffer( q, data_slot, STACK_HEAD, top, gen,
+                                         buffer, buff_size );
+
+    if ( status != SH_OK ) {
+
+        return ( status == SH_RETRY ) ? 0 : NO_ROOM;
+    }
+
     if ( remove_top( q, top, gen ) == 0) {
 
         return 0;   // try again
@@ -1437,9 +1518,17 @@ static long lifo_remove(
 }
 
 
+/*
+    fifo_remove -- take the first item off the item queue
+
+    returns its data slot, 0 to look again, or NO_ROOM if there is no memory for
+    it: it is then still there
+*/
 static long fifo_remove(
 
-    shr_q_s *q          // pointer to queue
+    shr_q_s *q,         // pointer to queue
+    void **buffer,      // address of buffer pointer -- not NULL
+    size_t *buff_size   // pointer to length of buffer -- not NULL
 
 )   {
 
@@ -1464,6 +1553,14 @@ static long fifo_remove(
         return 0;   // try again
     }
 
+    sh_status_e status = reserve_buffer( q, data_slot, HEAD, head, gen,
+                                         buffer, buff_size );
+
+    if ( status != SH_OK ) {
+
+        return ( status == SH_RETRY ) ? 0 : NO_ROOM;
+    }
+
     if ( remove_front( (shr_base_s*) q, head, gen, HEAD, TAIL ) == 0 ) {
 
         return 0;   // try again
@@ -1480,8 +1577,7 @@ static bool safely_copy_data(
     shr_q_s *q,         // pointer to queue
     long data_slot,     // array index of data
     sq_item_s *item,    // item pointer
-    void **buffer,      // address of buffer pointer, or NULL
-    size_t *buff_size   // pointer to length of buffer if buffer present
+    void *buffer        // buffer -- not NULL
 
 )   {
 
@@ -1503,7 +1599,7 @@ static bool safely_copy_data(
 
     array = view.extent->array;
 
-    copy_to_buffer( array, data_slot, item, buffer, buff_size );
+    copy_to_buffer( array, data_slot, item, buffer );
     return true;
 }
 
@@ -1605,6 +1701,8 @@ static sq_item_s deq(
     long *array = view.extent->array;
     sq_item_s item = { .status = SH_ERR_EMPTY };
     long data_slot = 0;
+    bool given = ( *buffer != NULL );
+    size_t size = *buff_size;
 
     while ( data_slot == 0 ) {
 
@@ -1621,19 +1719,31 @@ static sq_item_s deq(
 
                 }
 
+                if ( !given && *buffer != NULL ) {
+
+                    // made for an item that another remove then took
+                    free( *buffer );
+                    *buffer = NULL;
+                    *buff_size = size;
+                }
+
                 release_prev_extents( (shr_base_s*) q );
                 return item;    // queue empty
             }
 
-            data_slot = fifo_remove( q );
+            data_slot = fifo_remove( q, buffer, buff_size );
 
         } else {
 
-            data_slot = lifo_remove( q );
+            data_slot = lifo_remove( q, buffer, buff_size );
         }
     }
 
-    if ( safely_copy_data( q, data_slot, &item, buffer, buff_size ) ) {
+    if ( data_slot == NO_ROOM ) {
+
+        item.status = SH_ERR_NOMEM;
+
+    } else if ( safely_copy_data( q, data_slot, &item, *buffer ) ) {
 
         post_process_deq( q, data_slot, &item );
     }
@@ -1643,7 +1753,10 @@ static sq_item_s deq(
 }
 
 
-static sq_event_e next_event(
+#define EVNT_GONE ( -1 )        // no event: the node was taken by another
+
+
+static long next_event(
 
     shr_q_s *q,          // pointer to queue
     long slot
@@ -1657,7 +1770,13 @@ static sq_event_e next_event(
     }
 
     long *array = view.extent->array;
-    long next = array[ slot ];
+    long next = ALOAD( &array[ slot ] );
+
+    if ( next < HDR_END ) {
+
+        // another has taken the event and cleared its node
+        return EVNT_GONE;
+    }
 
     view = insure_in_range( (shr_base_s*) q, next );
     if ( view.slot == 0 ) {
@@ -1700,7 +1819,12 @@ static sq_event_e take_event(
             continue;
         }
 
-        sq_event_e event = next_event( q, head );
+        long event = next_event( q, head );
+
+        if ( event == EVNT_GONE ) {
+
+            continue;
+        }
 
         if ( remove_front( (shr_base_s*) q, head, gen, EVENT_HEAD,
                            EVENT_TAIL ) != 0 ) {
@@ -2209,6 +2333,11 @@ static sq_item_s remove_item(
             enq_release_gate( q );
             status = take_token( &q->current->array[ DEQ_SEM ] );
             continue;
+        }
+
+        if ( item.status == SH_ERR_NOMEM && status == SH_OK ) {
+
+            deq_release_gate( q );  // the item is still there for another
         }
 
         if ( item.status != SH_ERR_EMPTY || expired ) {
@@ -2867,7 +2996,8 @@ extern sh_status_e shr_q_addv_timedwait(
     SH_ERR_EMPTY    if q is empty
     SH_ERR_ARG      if q is NULL, or buffer pointer not NULL and length <= 0
     SH_ERR_STATE    if q is immutable or write only
-    SH_ERR_NOMEM    if not enough memory to satisfy request
+    SH_ERR_NOMEM    if not enough memory to satisfy request; the item is left
+                    on the queue
 */
 extern sq_item_s shr_q_remove(
 
@@ -2917,7 +3047,8 @@ extern sq_item_s shr_q_remove(
     SH_ERR_EMPTY    if q is empty
     SH_ERR_ARG      if q is NULL, or buffer pointer not NULL and length <= 0
     SH_ERR_STATE    if q is immutable or write only
-    SH_ERR_NOMEM    if not enough memory to satisfy request
+    SH_ERR_NOMEM    if not enough memory to satisfy request; the item is left
+                    on the queue
 */
 extern sq_item_s shr_q_remove_wait(
 
@@ -2970,7 +3101,8 @@ extern sq_item_s shr_q_remove_wait(
     SH_ERR_EMPTY    if q is empty
     SH_ERR_ARG      if q is NULL, or buffer pointer not NULL and length <= 0
     SH_ERR_STATE    if q is immutable or write only
-    SH_ERR_NOMEM    if not enough memory to satisfy request
+    SH_ERR_NOMEM    if not enough memory to satisfy request; the item is left
+                    on the queue
 */
 extern sq_item_s shr_q_remove_timedwait(
 

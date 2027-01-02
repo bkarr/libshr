@@ -23,6 +23,10 @@
        only one on the stack. The queue is never empty, and shr_q_head must not
        say that it is.
 
+       And a read of an event, after every LOOK_STRIDE instructions of it,
+       against another that has just taken that event's node off the list and
+       cleared it. The first must end as usual.
+
     2. Processes that add and remove, most of them asleep on a full or an empty
        queue, are killed with SIGKILL at random and replaced. Items must keep
        moving, none may be delivered twice, no more may be missing than readers
@@ -36,6 +40,7 @@
 */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -45,6 +50,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -58,7 +64,9 @@
 #define CREATE_STRIDE 13    // a create is several times longer than an add
 #define LOOK_STRIDE 3       // the fault this looks for was 16 instructions wide
 
-typedef enum { ADD, REMOVE, EVENT, HEAD } op_e;
+#define EVENT_HEAD 120      // its slot in the queue, as in shared_q.c
+
+typedef enum { ADD, REMOVE, EVENT, HEAD, TAKE } op_e;
 
 static char name[ 64 ];
 
@@ -298,6 +306,11 @@ static pid_t start_call( shr_q_s *q, op_e op ) {
         _exit( shr_q_head( q, &added, &id ) );
     }
 
+    if ( op == TAKE ) {
+
+        _exit( shr_q_event( q ) );
+    }
+
     _exit( op == REMOVE ? shr_q_remove( q, &buffer, &size ).status :
                           shr_q_add( q, &v, sizeof(v) ) );
 }
@@ -429,6 +442,69 @@ static int head_beside_move( long n, bool *ended ) {
 }
 
 
+/*
+    a read of the only event, and after n instructions of it another, stopped
+    once it has cleared the node that the first may have found at the head
+
+    returns SH_OK if the first ended by itself, or -1 if it did not, or cannot be
+    stepped; *ended is true if it ended before n instructions
+*/
+static int event_beside_event( long n, bool *ended ) {
+
+    long v = 1;
+    int status = 0, other = 0;
+    shr_q_s *q = new_queue( EVENT, false );
+    shr_q_add( q, &v, sizeof(v) );              // makes the event
+    int fd = shm_open( name, O_RDONLY, 0 );
+    struct stat st = { 0 };
+    fstat( fd, &st );
+    volatile long *array = mmap( NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0 );
+
+    if ( array == MAP_FAILED ) {
+
+        perror( "the queue cannot be read" );
+        exit( 2 );
+    }
+
+    long node = array[ EVENT_HEAD ];
+    pid_t first = start_call( q, TAKE );
+    *ended = false;
+
+    for ( long i = 0; i < n && !*ended; i++ ) {
+
+        *ended = !step( first, &status );
+    }
+
+    if ( !*ended && n < MAX_STEPS ) {
+
+        pid_t second = start_call( q, TAKE );
+        while ( array[ node ] != 0 && step( second, &other ) ) {
+
+            continue;
+        }
+
+        ptrace( PTRACE_CONT, first, NULL, NULL );
+        waitpid( first, &status, 0 );
+        kill( second, SIGKILL );
+        waitpid( second, NULL, 0 );
+    }
+
+    int result = SH_OK;
+
+    if ( !WIFEXITED( status ) ) {
+
+        result = -1;
+        kill( first, SIGKILL );
+        waitpid( first, NULL, 0 );
+    }
+
+    munmap( (void*) array, st.st_size );
+    close( fd );
+    shr_q_destroy( &q );
+    return result;
+}
+
+
 static bool every_look( const char *what, int (*call)( long, bool* ) ) {
 
     long bad = 0, first = 0, n = 0;
@@ -452,7 +528,7 @@ static bool every_look( const char *what, int (*call)( long, bool* ) ) {
 
     if ( bad ) {
 
-        printf( "%-12s another acts at each of %ld points: %ld times no item, "
+        printf( "%-12s another acts at each of %ld points: %ld times wrong, "
                 "the first after %ld instructions\n", what, n / LOOK_STRIDE, bad, first );
 
     } else {
@@ -680,6 +756,7 @@ static pid_t start_every_step( int i, const char *what, op_e op, bool lifo,
     if ( kind == 'l' ) {
 
         _exit( every_look( what, op == HEAD ? head_beside_move :
+                                 op == TAKE ? event_beside_event :
                                               remove_beside_add ) ? 0 : 1 );
     }
 
@@ -887,7 +964,8 @@ int main( int argc, char **argv ) {
         start_every_step( 6, "create map", ADD, false, 'm' ),
         start_every_step( 7, "create slist", ADD, false, 's' ),
         start_every_step( 8, "remove, add", REMOVE, false, 'l' ),
-        start_every_step( 9, "head, move", HEAD, false, 'l' )
+        start_every_step( 9, "head, move", HEAD, false, 'l' ),
+        start_every_step( 10, "two events", TAKE, false, 'l' )
     };
 
     for ( int i = 0; i < (int) ( sizeof(pids) / sizeof(pids[ 0 ]) ); i++ ) {

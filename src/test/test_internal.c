@@ -25,11 +25,13 @@ THE SOFTWARE.
 
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -469,6 +471,40 @@ static void test_failures_release_all(void)
     }
 }
 
+static bool no_room = false;
+
+// the linker sends every posix_fallocate here (see Makefile)
+extern int __real_posix_fallocate(int fd, off_t offset, off_t len);
+int __wrap_posix_fallocate(int fd, off_t offset, off_t len);
+int __wrap_posix_fallocate(int fd, off_t offset, off_t len)
+{
+    return no_room ? ENOSPC : __real_posix_fallocate(fd, offset, len);
+}
+
+// An object is created only with memory of its own. Up to 0.21.10 it was given
+// its size without any: with /dev/shm full the first store ended the process.
+static void test_create_without_room(void)
+{
+    shr_base_s *base = NULL;
+    int free_fd = next_fd();
+
+    shm_unlink("basetest");
+    no_room = true;
+    sh_status_e status = create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1);
+    no_room = false;
+    assert(status == SH_ERR_NOMEM);
+    assert(base == NULL);
+    assert(next_fd() == free_fd);
+    assert(shm_open("basetest", O_RDWR, FILE_MODE) == -1);
+
+    // the memory is there from the start
+    assert(create_base_object(&base, sizeof(shr_base_s), "basetest", "test", 4, 1) == SH_OK);
+    struct stat st;
+    assert(fstat(base->fd, &st) == 0);
+    assert(st.st_size == PAGE_SIZE && st.st_blocks * 512 >= PAGE_SIZE);
+    discard_object(&base);
+}
+
 int main(void)
 {
 	test_CAS();
@@ -485,6 +521,7 @@ int main(void)
     test_huge_data_allocation();
     test_allocation_up_to_limit();
     test_failures_release_all();
+    test_create_without_room();
 
     return 0;
 }
