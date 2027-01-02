@@ -7,6 +7,8 @@ text of its GitHub release (see `docs/RELEASING.md`). For versions up to
 
 ## Unreleased
 
+## 0.21.11 (2027-01-02)
+
 Rebuild every program that uses libshr. The memory layout has not changed, so
 existing queues, maps and skiplists still work, but a skiplist or a map that
 the first two faults have damaged must be created again. A program that is not
