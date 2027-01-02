@@ -523,6 +523,41 @@ quint verify queue_head_empty_wm.qnt --main qhe_stack --backend tlc --invariant 
 The witnesses `neverItem`, `neverStale`, `neverConfirms` and `neverHelps` are violated
 in `qhe_stack`, and `neverEmpty` in `qhe_nothing`, an empty queue left alone.
 
+`queue_reserve_wm.qnt` models `reserve_buffer`: a remove reads the size of the
+first item while it is still on its list, so that one for which there is no
+memory stays there.  Another remove may take the item meanwhile, and its node
+and data slot be used again; `free_data_slots` also writes a link over the
+size.  The size is used only if `HEAD` and then `HEAD_CNT` are unchanged.
+
+`safety`: a buffer is made, or `SH_ERR_NOMEM` returned, only for the size of an
+item that has been the first; a remove that succeeds has made its buffer for the
+item it took, and took the first; and none is left behind.
+
+```bash
+quint verify queue_reserve_wm.qnt --main qrs_lifo --backend tlc --invariant safety
+```
+
+| module                | what                                          | states | result |
+|-----------------------|-----------------------------------------------|--------|--------|
+| `qrs_fifo`            | 3 adds, 2 removers, 2 data slots, 3 nodes     | 2.3M   | passes |
+| `qrs_lifo`            | the same on the stack, 2 nodes                | 1.9M   | passes |
+| `qrs_fifo_1ds`        | one data slot, 2 nodes                        | 75k    | passes |
+| `qrs_lifo_1ds`        | one data slot, 1 node                         | 19k    | passes |
+| `qrs_*_cnt_first`     | `HEAD_CNT` looked at before `HEAD`            |        | fails: a buffer for what was never the first item |
+| `qrs_*_cnt_only`      | `HEAD` not read again                         |        | fails: the same |
+| `qrs_*_head_only`     | `HEAD_CNT` not read again                     |        | fails: the same |
+| `qrs_*_plain`         | the size by plain loads, without a fence      |        | fails: the same |
+| `qrs_fifo_no_check`   | neither read again                            |        | fails: the same |
+
+`qrs_*_cnt_first` was the first version of the code, and the model found the
+fault.  `HEAD_CNT` and `HEAD` are first read by plain loads, so on ARM the head
+may be the older one; if the same node came back to the head between the two
+looks, both matched.  `shr_q_head` looks at `HEAD_CNT` first too, but reads both
+with `ALOAD` to begin with, so its head is never the older one.  The witnesses
+`neverReused`, `neverNodeReused`, `neverStale` and `neverRetried` are violated in
+`qrs_fifo` and `qrs_lifo`.  The adder's operations are one step each.  TLC takes
+up to 8 GB for each run: do not run the two large ones at once.
+
 ## A process killed inside a queue call
 
 `queue_crash.qnt` lets a process die between any two steps of an add or a
@@ -560,6 +595,9 @@ quint verify queue_crash.qnt --main new_writer_dies --backend tlc --invariant sa
 | `new_writer_dies`      | 2 producers x 2                          | 29.6M  | passes |
 | `new_reader_dies`      | 1 producer x 3, 2 consumers              | 6.3M   | passes |
 | `new_both_die`         | one of each may die                      | 8.2M   | passes |
+| `new_no_memory`        | 1 producer x 2, 2 consumers, one finds no memory for an item | 302k | passes |
+| `new_no_memory_2writers` | 2 producers, the same                  | 4.0M   | passes |
+| `new_no_memory_keeps`  | it does not post the token it took       |        | fails: `noStrand`, with no crash |
 | `new_no_help`          | without moving `TAIL` on (C3)            |        | fails: `noFalseEmpty` |
 | `new_no_recheck`       | without re-reading `HEAD_CNT` (C3)       |        | fails: `noFalseEmpty` |
 | `new_other_node`       | "empty" from a `TAIL` that has moved on (C3) |     | fails: `noFalseEmpty`, 1 producer and 1 consumer |
@@ -1811,6 +1849,6 @@ sequentially consistent and cannot show it.
 - events, signals (except the arrival signal, in `queue_signal.qnt` and
   `queue_signal_wm.qnt`), timestamps, CoDel / expiry discard, vectors
 - weak memory ordering, except in `weak_mem.qnt`, `shared_map_wm.qnt`,
-  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt`, `queue_head_empty_wm.qnt`, `queue_crash_wm.qnt`, `queue_signal_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
+  `split_alloc_wm.qnt`, `extent_wm.qnt`, `map_defer_wm.qnt`, `queue_reuse_wm.qnt`, `queue_head_wm.qnt`, `queue_head_empty_wm.qnt`, `queue_reserve_wm.qnt`, `queue_crash_wm.qnt`, `queue_signal_wm.qnt` and the skiplist's `_wm` files: `data_alloc.qnt`,
   `extent.qnt` and the others are sequentially consistent
 - liveness (lock-freedom), except in the skiplist models (`progress`); elsewhere only safety invariants are checked

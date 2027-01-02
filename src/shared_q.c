@@ -1331,7 +1331,9 @@ static void initialize_item_vector(
     one for which there is no memory stays for the next remove. The block may be
     freed and reused at any moment, so what it says of its size is used only if
     the list's head and its counter are afterwards still what they were: of two
-    plain loads the head may be the older one on ARM.
+    plain loads the head may be the older one on ARM. The head is looked at first:
+    if the counter were, the same node could come back to the head between the two
+    looks (spec/queue_reserve_wm.qnt, qrs_lifo_cnt_first).
 
     returns sh_status_e:
 
@@ -1366,10 +1368,10 @@ static sh_status_e reserve_buffer(
         vcnt = ALOAD( &view.extent->array[ data_slot + VEC_CNT ] );
     }
 
-    ORDER_READS();      // as in read_first_item (qhw_reuse_no_fence)
+    ORDER_READS();      // as in read_first_item
 
-    if ( ALOAD( &q->current->array[ first + 1 ] ) != gen ||
-         ALOAD( &q->current->array[ first ] ) != head ) {
+    if ( ALOAD( &q->current->array[ first ] ) != head ||
+         ALOAD( &q->current->array[ first + 1 ] ) != gen ) {
 
         return SH_RETRY;
     }
