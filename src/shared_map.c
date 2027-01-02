@@ -2337,9 +2337,9 @@ static bool evict_for_space(
 
 
 /*
-    map_store -- add, put or update
+    store_key -- add, put or update
 */
-static sm_item_s map_store(
+static sm_item_s store_key(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
@@ -2497,10 +2497,36 @@ static sm_item_s map_store(
 }
 
 
+// store_key for a key that may lie in the buffer
+static sm_item_s map_store(
+
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    uint8_t *key,               // pointer to key -- not NULL
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
+    long pair_slot,             // k/v pair, private to this thread
+    store_e mode,               // add, put or update
+    long token,                 // ST_UPDATE: state token required
+    void **buffer,              // address of buffer pointer -- not NULL
+    size_t *buff_size           // pointer to size of buffer -- not NULL
+
+)   {
+
+    uint8_t *copy;
+    if ( key_apart_from_buffer( &key, klength, *buffer, *buff_size, &copy ) != SH_OK ) {
+
+        return (sm_item_s) { .status = SH_ERR_NOMEM };
+    }
+
+    sm_item_s item = store_key( map, key, klength, pair_slot, mode, token, buffer, buff_size );
+    free( copy );
+    return item;
+}
+
+
 /*
-    map_take -- remove, or delete if token is not 0
+    take_key -- remove, or delete if token is not 0
 */
-static sm_item_s map_take(
+static sm_item_s take_key(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
@@ -2579,10 +2605,34 @@ static sm_item_s map_take(
 }
 
 
+// take_key for a key that may lie in the buffer
+static sm_item_s map_take(
+
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    uint8_t *key,               // pointer to key -- not NULL
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
+    long token,                 // state token required, or 0 for any
+    void **buffer,              // address of buffer pointer -- not NULL
+    size_t *buff_size           // pointer to size of buffer -- not NULL
+
+)   {
+
+    uint8_t *copy;
+    if ( key_apart_from_buffer( &key, klength, *buffer, *buff_size, &copy ) != SH_OK ) {
+
+        return (sm_item_s) { .status = SH_ERR_NOMEM };
+    }
+
+    sm_item_s item = take_key( map, key, klength, token, buffer, buff_size );
+    free( copy );
+    return item;
+}
+
+
 /*
-    map_lookup -- get, get_select or get_attr
+    lookup_key -- get, get_select or get_attr
 */
-static sm_item_s map_lookup(
+static sm_item_s lookup_key(
 
     shr_map_s *map,             // pointer to map struct -- not NULL
     uint8_t *key,               // pointer to key -- not NULL
@@ -2636,6 +2686,30 @@ static sm_item_s map_lookup(
         item.token = pr.seen.high;
         return item;
     }
+}
+
+
+// lookup_key for a key that may lie in the buffer
+static sm_item_s map_lookup(
+
+    shr_map_s *map,             // pointer to map struct -- not NULL
+    uint8_t *key,               // pointer to key -- not NULL
+    size_t klength,             // length of key -- greater than 0, at most INT_MAX
+    const fetch_s *what,        // what to read
+    void **buffer,              // address of buffer pointer -- not NULL
+    size_t *buff_size           // pointer to size of buffer -- not NULL
+
+)   {
+
+    uint8_t *copy;
+    if ( key_apart_from_buffer( &key, klength, *buffer, *buff_size, &copy ) != SH_OK ) {
+
+        return (sm_item_s) { .status = SH_ERR_NOMEM };
+    }
+
+    sm_item_s item = lookup_key( map, key, klength, what, buffer, buff_size );
+    free( copy );
+    return item;
 }
 
 
@@ -3662,12 +3736,19 @@ extern sm_item_s shr_map_scan(
         return (sm_item_s) { .status = SH_ERR_ARG };
     }
 
+    uint8_t *copy;
+    if ( key_apart_from_buffer( &prefix, plength, *buffer, *buff_size, &copy ) != SH_OK ) {
+
+        return (sm_item_s) { .status = SH_ERR_NOMEM };
+    }
+
     guard_map_memory( map );
 
     sm_item_s result = map_scan( map, cursor, prefix, plength, after_token, flags,
                                  buffer, buff_size );
 
     unguard_map_memory( map );
+    free( copy );
     return result;
 }
 

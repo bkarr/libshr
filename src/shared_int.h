@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <shared.h>
 
 
@@ -492,6 +493,53 @@ extern view_s realloc_pooled_mem(
 extern void release_prev_extents(
     shr_base_s *base    // pointer to base struct -- not NULL
 );
+
+
+/*
+    key_apart_from_buffer -- makes a private copy of a key that lies in the
+    buffer that the call is to write to
+
+    A caller may pass on a key that the call before left in the buffer. Once the
+    buffer has been written to, or replaced, the key is no longer there, and a
+    call that has to look again would look for something else.
+
+    effects:
+
+    *key is the key to use, and *copy is for the caller to free; it is NULL if
+    the key was apart already, and then no memory is needed
+
+    returns SH_OK, or SH_ERR_NOMEM if there is no memory for the copy
+*/
+static inline sh_status_e key_apart_from_buffer(
+
+    uint8_t **key,          // address of pointer to key -- not NULL
+    size_t klength,         // length of key
+    void *buffer,           // buffer, or NULL
+    size_t buff_size,       // size of buffer
+    uint8_t **copy          // address of pointer to copy -- not NULL
+
+)   {
+
+    uintptr_t k = (uintptr_t) *key;
+    uintptr_t b = (uintptr_t) buffer;
+    *copy = NULL;
+
+    if ( klength == 0 || buffer == NULL ||
+         ( k < b ? b - k >= klength : k - b >= buff_size ) ) {
+
+        return SH_OK;
+    }
+
+    *copy = (uint8_t*) malloc( klength );
+    if ( *copy == NULL ) {
+
+        return SH_ERR_NOMEM;
+    }
+
+    memcpy( *copy, *key, klength );
+    *key = *copy;
+    return SH_OK;
+}
 
 
 extern sh_status_e perform_name_validations(

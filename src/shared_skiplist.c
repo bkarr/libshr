@@ -1699,6 +1699,17 @@ static sl_item_s remove_key(
         continue;
     }
 
+    // The cleanup seeks the node by its key (S7). The caller's may have been in
+    // the buffer just written to, so the key is used where it is, as in take_end
+    long pair = vw.low & ~VW_DEAD;
+    long *pp;
+    while ( ( pp = reach_pair( sl, pair ) ) == NULL ) {
+
+        continue;
+    }
+
+    key_target( &t, (uint8_t*) &pp[ P_DATA_HDR ], pp[ P_KEY_LENGTH ] );
+
     if ( finish_remove( sl, path.fn, np, &t ) ) {
 
         free_node( sl, path.fn, np );
@@ -2253,10 +2264,16 @@ extern sl_item_s shr_sl_put(
     }
 
     sl_item_s old = { .status = SH_OK };
+    uint8_t *copy;
+    if ( key_apart_from_buffer( &key, klength, *buffer, *buff_size, &copy ) != SH_OK ) {
+
+        return (sl_item_s) { .status = SH_ERR_NOMEM };
+    }
 
     guard_sl_memory( sl );
     sh_status_e status = store_pair( sl, key, klength, value, vlength, &old, buffer, buff_size );
     unguard_sl_memory( sl );
+    free( copy );
 
     if ( status != SH_OK ) {
 
@@ -2296,9 +2313,16 @@ extern sl_item_s shr_sl_get(
         return (sl_item_s) { .status = SH_ERR_ARG };
     }
 
+    uint8_t *copy;
+    if ( key_apart_from_buffer( &key, klength, *buffer, *buff_size, &copy ) != SH_OK ) {
+
+        return (sl_item_s) { .status = SH_ERR_NOMEM };
+    }
+
     guard_sl_memory( sl );
     sl_item_s item = get_key( sl, key, klength, buffer, buff_size );
     unguard_sl_memory( sl );
+    free( copy );
 
     return item;
 }

@@ -26,6 +26,7 @@ THE SOFTWARE.
 #include <assert.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -3216,6 +3217,79 @@ static void test_seed( void ) {
 }
 
 
+#define SCANNED 15              // keys, which stay in one bucket
+#define REWRITES 300000
+
+static volatile bool rewriting;
+
+static void *rewrite_values( void *arg ) {
+
+    shr_map_s *map = arg;
+    void *buffer = NULL;
+    size_t size = 0;
+    char key[ 32 ];
+    char value[ 100 ];
+    memset( value, 'v', sizeof(value) );
+
+    for ( unsigned i = 0; i < REWRITES; i++ ) {
+
+        sprintf( key, "some-key-%04d", i * 7 % SCANNED );
+        assert( shr_map_put( map, (uint8_t*) key, 13, value, 20 + i % 80, &buffer, &size ).status == SH_OK );
+    }
+
+    free( buffer );
+    rewriting = false;
+    return NULL;
+}
+
+// A key may lie in the buffer that the call writes to, as the one that
+// shr_map_scan gives does. Up to 0.21.10 a call that had to look again, as the
+// value was replaced meanwhile, then looked for what it had copied over the key:
+// a put added the key a second time, and a get said that it was not there.
+static void test_key_in_buffer( void ) {
+
+    shr_map_s *map = NULL;
+    size_t size = 512;
+    void *buffer = malloc( size );
+    char key[ 32 ];
+
+    shm_unlink( "testkeys" );
+    assert( shr_map_create( &map, "testkeys", 0 ) == SH_OK );
+    for ( int i = 0; i < SCANNED; i++ ) {
+
+        sprintf( key, "some-key-%04d", i );
+        assert( shr_map_add( map, (uint8_t*) key, 13, "v", 1, &buffer, &size ).status == SH_OK );
+    }
+
+    pthread_t writer;
+    rewriting = true;
+    assert( pthread_create( &writer, NULL, rewrite_values, map ) == 0 );
+
+    while ( rewriting ) {
+
+        uint64_t cursor = 0;
+        sm_item_s item = shr_map_scan( map, &cursor, NULL, 0, 0, SM_SCAN_KEYS_ONLY, &buffer, &size );
+        while ( item.status == SH_OK ) {
+
+            item = shr_map_get( map, item.key, item.klength, &buffer, &size );
+            assert( item.status == SH_OK );
+            item = shr_map_scan( map, &cursor, NULL, 0, 0, SM_SCAN_KEYS_ONLY, &buffer, &size );
+            if ( item.status == SH_OK ) {
+
+                item = shr_map_put( map, item.key, item.klength, "wwww", 4, &buffer, &size );
+                assert( item.status == SH_OK && item.vlength > 0 );
+                item = shr_map_scan( map, &cursor, NULL, 0, 0, SM_SCAN_KEYS_ONLY, &buffer, &size );
+            }
+        }
+        assert( shr_map_count( map ) == SCANNED );
+    }
+
+    assert( pthread_join( writer, NULL ) == 0 );
+    free( buffer );
+    assert( shr_map_destroy( &map ) == SH_OK );
+}
+
+
 int main( void ) {
 
     /*
@@ -3260,6 +3334,7 @@ int main( void ) {
     test_count_too_low();
     test_invalid_arguments();
     test_seed();
+    test_key_in_buffer();
 
     return 0;
 }

@@ -600,6 +600,74 @@ static void test_pop_without_memory( void ) {
 }
 
 
+// A key may lie in the buffer that the call writes to, as the one that
+// shr_sl_next gives does. Up to 0.21.10 a remove then sought the node by what it
+// had just copied over the key, and freed it while other nodes still led to it.
+static void test_key_in_buffer( void ) {
+
+    enum { KEYS = 500, VALUE = 400 };
+    shr_sl_s *sl = NULL;
+    uint8_t key[ 64 ];
+    uint8_t value[ VALUE ];
+    memset( value, '!', sizeof(value) );
+
+    shm_unlink( NAME );
+    assert( shr_sl_create( &sl, NAME, 0, SL_FAIL_WHEN_FULL ) == SH_OK );
+    for ( long i = 0; i < KEYS; i++ ) {
+
+        // values that fit in the buffer, and some for which it is replaced
+        assert( shr_sl_add( sl, key, make_key( key, i ), value, i % 3 ? 24 : VALUE ) == SH_OK );
+    }
+
+    for ( long i = 1; i < KEYS; i += 2 ) {
+
+        size_t size = 64;
+        void *buffer = malloc( size );
+        sl_item_s item = shr_sl_next( sl, key, make_key( key, i ), SL_INCLUSIVE | SL_KEYS_ONLY,
+                                      &buffer, &size );
+        assert( item.status == SH_OK && item.key == buffer );
+
+        if ( i % 4 == 1 ) {
+
+            item = shr_sl_put( sl, item.key, item.klength, "new", 3, &buffer, &size );
+            assert( item.status == SH_OK && item.vlength == ( i % 3 ? 24 : VALUE ) );
+            item = shr_sl_next( sl, key, make_key( key, i ), SL_INCLUSIVE | SL_KEYS_ONLY,
+                                &buffer, &size );
+            item = shr_sl_get( sl, item.key, item.klength, &buffer, &size );
+            assert( item.status == SH_OK && item.vlength == 3 );
+            item = shr_sl_next( sl, key, make_key( key, i ), SL_INCLUSIVE | SL_KEYS_ONLY,
+                                &buffer, &size );
+        }
+
+        item = shr_sl_remove( sl, item.key, item.klength, &buffer, &size );
+        assert( item.status == SH_OK );
+        assert( shr_sl_get( sl, key, make_key( key, i ), &buffer, &size ).status == SH_ERR_NO_MATCH );
+        free( buffer );
+    }
+
+    // nodes used again, and a walk that must meet every key once, in order
+    for ( long i = KEYS; i < KEYS + KEYS / 2; i++ ) {
+
+        assert( shr_sl_add( sl, key, make_key( key, i ), "value", 5 ) == SH_OK );
+    }
+
+    void *buffer = NULL;
+    size_t size = 0;
+    sl_item_s item = shr_sl_next( sl, NULL, 0, 0, &buffer, &size );
+    for ( long i = 0; i < KEYS + KEYS / 2; i += i < KEYS ? 2 : 1 ) {
+
+        assert( item.status == SH_OK );
+        assert( item.klength == make_key( key, i ) && memcmp( item.key, key, item.klength ) == 0 );
+        item = shr_sl_next( sl, item.key, item.klength, 0, &buffer, &size );
+    }
+    assert( item.status == SH_ERR_EMPTY );
+    assert( shr_sl_count( sl ) == KEYS );
+
+    free( buffer );
+    assert( shr_sl_destroy( &sl ) == SH_OK );
+}
+
+
 int main( void ) {
 
     test_create_error_paths();
@@ -612,6 +680,8 @@ int main( void ) {
     test_eviction( SL_EVICT_HIGH );
     test_read_only();
     test_pop_without_memory();
+    alarm( 30 );                // lost keys can make a later call endless
+    test_key_in_buffer();
 
     return 0;
 }
